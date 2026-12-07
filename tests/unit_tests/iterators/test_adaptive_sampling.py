@@ -245,3 +245,35 @@ def test_core_run_plots_latest_iteration_after_restart(adaptive_sampling_iterato
         adaptive_sampling_iterator.parameters,
         global_settings=adaptive_sampling_iterator.global_settings,
     )
+
+
+def test_map_noise_from_all_successful_outputs(global_settings, default_parameters_uniform_2d):
+    """Test that the MAP noise is estimated from all successful outputs."""
+    observations = np.array([1.0, 2.0, 3.0])
+    forward_model = Mock()
+    forward_model.evaluate.return_value = {
+        "result": np.array([[1.5, 2.0, 3.0], [np.nan, 2.0, 3.0]])
+    }
+    likelihood_model = Gaussian(forward_model, observations, noise_type="MAP_jeffrey_variance")
+    iterator = AdaptiveSampling(
+        model=Mock(),
+        parameters=default_parameters_uniform_2d,
+        global_settings=global_settings,
+        likelihood_model=likelihood_model,
+        initial_train_samples=np.array([[0.3, 0.4], [0.5, 0.6]]),
+        solving_iterator=Mock(spec=SequentialMonteCarloChopin),
+        num_new_samples=2,
+        num_steps=1,
+    )
+    # State of the second step: one earlier output, the new samples already appended.
+    iterator.x_train = np.array([[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]])
+    iterator.model_outputs = np.array([[1.0, 3.0, 3.0]])
+
+    log_likelihood = iterator.eval_log_likelihood()
+
+    expected = Gaussian(Mock(), observations, noise_type="MAP_jeffrey_variance")
+    expected.update_covariance(np.array([[1.0, 3.0, 3.0], [1.5, 2.0, 3.0]]))
+    np.testing.assert_allclose(
+        likelihood_model.normal_distribution.covariance, expected.normal_distribution.covariance
+    )
+    assert np.isfinite(log_likelihood).all()

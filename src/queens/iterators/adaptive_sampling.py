@@ -167,7 +167,7 @@ class AdaptiveSampling(Iterator):
         # filter failed evaluations from model outputs and x_train
         self._filter_failed_evaluations()
         if self.likelihood_model.noise_type.startswith("MAP"):
-            self.likelihood_model.update_covariance(model_output)
+            self.likelihood_model.update_covariance(self.model_outputs)
         log_likelihood = self.likelihood_model.normal_distribution.logpdf(self.model_outputs)
         log_likelihood -= self.likelihood_model.normal_distribution.logpdf_const
         return log_likelihood
