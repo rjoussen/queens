@@ -325,6 +325,72 @@ def discrepancy_of(stacked):
     return np.where(stacked[:, 1] < 0, np.nan, discrepancy)
 
 
+def test_add_training_samples_selectively(global_settings, default_parameters_uniform_2d):
+    """Test selective simulation and completing the most likely sample."""
+    forward_model = Mock()
+    forward_model.evaluate.side_effect = lambda stacked: {"result": discrepancy_of(stacked)}
+    likelihood_model = ScaledDiscrepancy(forward_model, experiment_inputs, 3)
+    model = Mock(spec=LogpdfGaussianProcess)
+    iterator = AdaptiveSampling(
+        model=model,
+        parameters=default_parameters_uniform_2d,
+        global_settings=global_settings,
+        likelihood_model=likelihood_model,
+        initial_train_samples=np.array(
+            [[2.0, 0.0, 1.0, 2.0], [1.5, 0.0, 1.0, 2.0], [-1.0, 0.0, 1.0, 2.0]]
+        ),
+        solving_iterator=Mock(spec=SequentialMonteCarloChopin),
+        num_new_samples=2,
+        num_steps=1,
+    )
+    iterator.x_train = np.empty((0, 4))
+    iterator.x_train_failed = np.empty((0, 4))
+
+    # Step 1: everything is simulated; the simulations of the third sample fail.
+    model.is_trained = False
+    model.experiments_to_simulate.return_value = np.ones((3, 3), dtype=bool)
+    iterator.add_training_samples()
+    np.testing.assert_array_equal(iterator.x_train_failed, [[-1.0, 0.0, 1.0, 2.0]])
+    np.testing.assert_allclose(likelihood_model.scale, [0.5, 0.5, 0.5])
+    assert np.argmax(iterator.y_train[:, 0]) == 1
+
+    # Step 2: the surrogate selects experiment 2 of the first new sample only. Its simulation is
+    # better than all others, which makes this sample the most likely one (its predictions count
+    # like the best simulations), so its experiments 0 and 1 are simulated for the scales.
+    forward_model.evaluate.reset_mock()
+    model.is_trained = True
+    model.experiments_to_simulate.return_value = np.array([[False, False, True], [False] * 3])
+    predicted = np.array([[1.0] * 3, [0.5] * 3, [0.1, 0.1, 0.25], [2.0] * 3])
+    model.contribution_mean_and_std.return_value = (-0.5 * (predicted / 0.5) ** 2, None)
+    iterator.x_train_new = np.array([[1.0, 0.25, 1.25, 2.25], [3.0, 0.0, 1.0, 2.0]])
+    iterator.add_training_samples()
+
+    assert forward_model.evaluate.call_count == 2
+    np.testing.assert_allclose(iterator.model_outputs[2], [0.25, 0.25, 0.25])
+    assert np.isnan(iterator.model_outputs[3]).all()
+    np.testing.assert_allclose(likelihood_model.scale, [0.25, 0.25, 0.25])
+    assert np.nanargmax(iterator.y_train[:, 0]) == 2 and np.isnan(iterator.y_train[3, 0])
+    contributions = model.initialize.call_args.args[1]
+    assert np.isnan(contributions[3]).all() and np.isfinite(contributions[:3]).all()
+
+    # Step 3: the new sample looks best, but the simulations that complete it fail, so it is
+    # dropped and the scales stay.
+    forward_model.evaluate.reset_mock()
+    forward_model.evaluate.side_effect = lambda stacked: {
+        "result": np.where(stacked[:, 0] == 0, np.nan, discrepancy_of(stacked))
+    }
+    model.experiments_to_simulate.return_value = np.array([[False, False, True]])
+    predicted = np.vstack([predicted, [0.05, 0.05, 0.1]])
+    model.contribution_mean_and_std.return_value = (-0.5 * (predicted / 0.25) ** 2, None)
+    iterator.x_train_new = np.array([[1.0, 0.1, 1.1, 2.1]])
+    iterator.add_training_samples()
+
+    assert forward_model.evaluate.call_count == 2
+    np.testing.assert_array_equal(iterator.x_train_failed[-1], [1.0, 0.1, 1.1, 2.1])
+    assert iterator.x_train.shape[0] == 4 and not np.isinf(iterator.model_outputs).any()
+    np.testing.assert_allclose(likelihood_model.scale, [0.25, 0.25, 0.25])
+
+
 def adaptive_sampling_of(likelihood_model, model, initial_train_samples, parameters, settings):
     """Adaptive sampling with real likelihood and surrogate, no solver."""
     iterator = AdaptiveSampling(
@@ -361,8 +427,35 @@ def test_scaled_discrepancy_with_plain_surrogate(global_settings, default_parame
 
     np.testing.assert_array_equal(iterator.x_train_failed, samples[:1])
     assert np.isfinite(iterator.model_outputs).all()
-    fit = iterator.model.regression
+    fit = iterator.model.fits[0]
     assert fit.x_train.shape[0] == 7
     np.testing.assert_allclose(
         (fit.y_train[:, 0] + iterator.model.prior_gp_mean) * fit.scaler_y, iterator.y_train[:, 0]
+    )
+
+
+def test_gaussian_with_additive_surrogate(global_settings, default_parameters_uniform_2d):
+    """Test a Gaussian likelihood as the single experiment of the surrogate."""
+    forward_model = Mock()
+    forward_model.evaluate.side_effect = lambda samples: {"result": samples}
+    likelihood_model = Gaussian(
+        forward_model=forward_model,
+        observations=np.array([0.5, 0.5]),
+        noise_type="fixed_variance",
+        noise_value=0.1,
+    )
+    samples = np.random.default_rng(0).uniform(size=(8, 2))
+    iterator = adaptive_sampling_of(
+        likelihood_model,
+        LogpdfGaussianProcess("GPMAP-I", experiment_inputs=lambda x: [x]),
+        samples,
+        default_parameters_uniform_2d,
+        global_settings,
+    )
+
+    iterator.add_training_samples()
+
+    assert len(iterator.model.fits) == 1
+    np.testing.assert_allclose(
+        iterator.y_train[:, 0], likelihood_model.shifted_log_likelihood_contributions(samples)[:, 0]
     )

@@ -163,8 +163,8 @@ class AdaptiveSamplingVisualization:
         x_train_failed = results["x_train_failed"][iteration]
         log_likelihood = results["y_train"][iteration].reshape(-1)
 
-        # max likelihood sample
-        ml_index = np.argmax(log_likelihood)
+        # max likelihood sample; the log-likelihood is NaN where not all experiments were simulated
+        ml_index = np.nanargmax(log_likelihood)
         ml_sample = x_train[ml_index]
         # Values of the most likely sample, listed below its legend entry.
         ml_values = [

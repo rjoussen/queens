@@ -39,7 +39,7 @@ jax.config.update("jax_enable_x64", True)
 
 @dataclass
 class _Fit:
-    """Gaussian process regression, trained on scaled data.
+    """Gaussian process regression of one contribution, trained on scaled data.
 
     Attributes:
         scaler_x (obj): Scaler of the input samples
@@ -85,12 +85,38 @@ class _Fit:
 
 
 class LogpdfGaussianProcess(Model):
-    """Gaussian process surrogate of a log-likelihood.
+    r"""Gaussian process surrogate of a log-likelihood.
 
-    The Gaussian process predicts a mean and a standard deviation of the log-likelihood, which are
-    approximated according to the approximation type: the mean (GPMAP-I), the quantile constrained
-    to the upper bound of the log-likelihood (CGPMAP-II), or the constrained quantile of the
-    mixture over the hyperparameter samples (CFBGP).
+    By default, one Gaussian process approximates the log-likelihood on all inputs. Many
+    log-likelihoods are a sum over experiments, and each experiment depends only on a few inputs,
+    e.g., the parameters shared by all experiments and its own ones:
+
+    .. math::
+        \log L(\theta) = \sum_k \sum_j \ell_{kj}(g_k(\theta)),
+
+    where experiment :math:`k` may contribute several outputs :math:`j`, e.g., for several measured
+    quantities. With ``experiment_inputs`` (:math:`g_k`), each contribution :math:`\ell_{kj}` gets
+    its own Gaussian process on the inputs of its experiment, trained on the samples at which this
+    experiment was simulated. The means and variances of the contributions add up, and the sum is
+    then approximated according to the approximation type: its mean (GPMAP-I), its quantile
+    constrained to the upper bound of the log-likelihood (CGPMAP-II), or the constrained quantile of
+    the mixture over the hyperparameter samples (CFBGP), whose i-th samples of all contributions are
+    combined.
+
+    With ``experiment_inputs``, the surrogate also decides which experiments of a new sample to
+    simulate: those whose standard deviation, summed in quadrature over their outputs, exceeds
+    ``simulation_threshold``; the others are known well enough. Two optional safeguards keep one
+    contribution from spoiling the sum:
+
+    * The training values of each contribution are cut off at ``contribution_floor``. A single
+      contribution far below it already rules a sample out, so the posterior cannot tell such
+      values apart, while their range would scale the values near the maximum away and let the
+      Gaussian process overshoot.
+    * The mean of each contribution is capped at ``contribution_upper_bound``, the largest value a
+      contribution can take.
+
+    The contributions come from the likelihood model, ordered by experiment: column
+    ``k * num_outputs_per_experiment + j`` holds output j of experiment k.
 
     Attributes:
         approx_type (str): Approximation type ('GPMAP-I', 'CGPMAP-II' or 'CFBGP')
@@ -105,9 +131,16 @@ class LogpdfGaussianProcess(Model):
                              bound of the likelihood model is used.
         quantile (float): Confidence quantile
         jitter (float): Nugget term for numerical stability of Cholesky decomposition
-        regression (_Fit): Trained Gaussian process regression
-        jit_func_constrain (obj): Jitted approximation of the log-likelihood from its means and
-                                  standard deviations (CGPMAP-II and CFBGP)
+        experiment_inputs (callable): Function that maps samples to the list of inputs of the
+                                      experiments, None for one Gaussian process on all inputs
+        contribution_floor (float): Lower cut-off of the training values of each contribution
+        contribution_upper_bound (float): Largest value a contribution can take
+        simulation_threshold (float): Standard deviation of an experiment above which it is
+                                      simulated
+        num_outputs_per_experiment (int): Number of contributions of each experiment
+        fits (list): Gaussian process regression of each contribution
+        jit_func_constrain (obj): Jitted approximation of the sum from its means and standard
+                                  deviations (CGPMAP-II and CFBGP)
     """
 
     def __init__(
@@ -122,6 +155,10 @@ class LogpdfGaussianProcess(Model):
         upper_bound=None,
         quantile=0.9,
         jitter=1.0e-16,
+        experiment_inputs=None,
+        contribution_floor=None,
+        contribution_upper_bound=None,
+        simulation_threshold=0.0,
     ):
         """Initialize LogpdfGP.
 
@@ -138,6 +175,18 @@ class LogpdfGaussianProcess(Model):
                                       default upper bound of the likelihood model is used.
             quantile (float, opt): Confidence quantile
             jitter (float, opt): Nugget term for numerical stability of Cholesky decomposition
+            experiment_inputs (callable, opt): Function that maps samples of shape
+                (num_samples, num_parameters) to the list of inputs of the experiments, e.g., the
+                same as for the likelihood. The experiments may have different numbers of inputs.
+                If None, one Gaussian process approximates the sum of the contributions on all
+                inputs.
+            contribution_floor (float, opt): Lower cut-off of the training values of each
+                                             contribution, None for no cut-off
+            contribution_upper_bound (float, opt): Largest value a contribution can take, e.g., 0
+                                                   for a scaled discrepancy; None for no cap
+            simulation_threshold (float, opt): Standard deviation (in units of the log-likelihood)
+                of an experiment of a new sample above which it is simulated; 0 simulates all
+                experiments
         """
         if approx_type not in ["GPMAP-I", "CGPMAP-II", "CFBGP"]:
             raise ValueError(f"Invalid approximation type: {approx_type}")
@@ -153,30 +202,64 @@ class LogpdfGaussianProcess(Model):
         self.upper_bound = upper_bound
         self.quantile = quantile
         self.jitter = jitter
-        self.regression = None
+        self.experiment_inputs = experiment_inputs
+        self.contribution_floor = contribution_floor
+        self.contribution_upper_bound = contribution_upper_bound
+        self.simulation_threshold = simulation_threshold
+        self.num_outputs_per_experiment = 1
+        self.fits = []
         self.jit_func_constrain = None
 
         super().__init__()
 
     def initialize(self, x_train, y_train, default_upper_bound):
-        """Train the Gaussian process on the log-likelihood.
+        """Train the Gaussian processes.
 
         Args:
             x_train (np.ndarray): Training input samples
             y_train (np.ndarray): Training log-likelihood values, or contributions to them of shape
-                                  (num_samples, num_contributions), which are summed
+                                  (num_samples, num_contributions); NaN where an experiment was not
+                                  simulated, which is not used for training
             default_upper_bound (float): Upper bound of the log-likelihood that is used if no
                                          upper bound was provided on construction
         """
-        y_train = np.asarray(y_train, dtype=float)
-        y_train = y_train.reshape(y_train.shape[0], -1).sum(axis=1)
-        x_train = np.asarray(x_train).reshape(y_train.size, -1)
+        contributions = np.asarray(y_train, dtype=float)
+        contributions = contributions.reshape(contributions.shape[0], -1)
+        x_train = np.asarray(x_train).reshape(contributions.shape[0], -1)
+
+        complete = ~np.isnan(contributions).any(axis=1)
         if self.upper_bound is None:
             self.upper_bound = default_upper_bound
-        self.upper_bound = np.array(max(y_train.max(), self.upper_bound))
+        if complete.any():
+            self.upper_bound = max(contributions[complete].sum(axis=1).max(), self.upper_bound)
+        self.upper_bound = np.array(self.upper_bound)
         _logger.info("Upper bound: %f", self.upper_bound)
 
-        self.regression = self.fit(x_train, y_train)
+        if self.experiment_inputs is None:
+            targets = [(x_train, contributions.sum(axis=1))]
+        else:
+            inputs = self.experiment_inputs(x_train)
+            num_outputs, remainder = divmod(contributions.shape[1], len(inputs))
+            if num_outputs == 0 or remainder != 0:
+                raise ValueError(
+                    f"experiment_inputs gives {len(inputs)} experiments, which does not fit the "
+                    f"{contributions.shape[1]} contributions."
+                )
+            self.num_outputs_per_experiment = num_outputs
+            targets = [
+                (inputs[column // num_outputs], contributions[:, column])
+                for column in range(contributions.shape[1])
+            ]
+
+        self.fits = []
+        for i, (inputs_of_target, values) in enumerate(targets):
+            if len(targets) > 1:
+                _logger.info("Contribution %i of %i:", i + 1, len(targets))
+            simulated = ~np.isnan(values)
+            inputs_of_target, values = inputs_of_target[simulated], values[simulated]
+            if self.contribution_floor is not None:
+                values = np.maximum(values, self.contribution_floor)
+            self.fits.append(self.fit(inputs_of_target, values))
 
         if self.approx_type == "CGPMAP-II":
             self.jit_func_constrain = jit(
@@ -192,11 +275,11 @@ class LogpdfGaussianProcess(Model):
             )
 
     def fit(self, x_train, y_train):
-        """Train the Gaussian process regression.
+        """Train the Gaussian process regression of one contribution.
 
         Args:
             x_train (np.ndarray): Training input samples of shape (num_samples, num_inputs)
-            y_train (np.ndarray): Training log-likelihood values of shape (num_samples,)
+            y_train (np.ndarray): Training values of shape (num_samples,)
 
         Returns:
             _Fit: Trained regression
@@ -297,16 +380,68 @@ class LogpdfGaussianProcess(Model):
         )
         return chol_k_train_train, v_train
 
-    def experiments_to_simulate(self, samples):
-        """Experiments of the samples to simulate: all of them.
+    def _component_mean_and_std(self, samples):
+        """Contribution means and stds per hyperparameter sample.
 
         Args:
             samples (np.ndarray): Input samples of shape (num_samples, num_parameters)
 
         Returns:
-            np.ndarray: Boolean array of shape (num_samples, 1), true for all experiments
+            mean (np.ndarray): Means (capped) of shape
+                               (num_contributions, num_hyperparameter_samples, num_samples)
+            std (np.ndarray): Standard deviations of the same shape
         """
-        return np.ones((len(samples), 1), dtype=bool)
+        inputs = [samples] if self.experiment_inputs is None else self.experiment_inputs(samples)
+        means, stds = [], []
+        for column, fit in enumerate(self.fits):
+            mean, std = fit.mean_and_std(inputs[column // self.num_outputs_per_experiment])
+            if self.contribution_upper_bound is not None:
+                mean = np.minimum(mean, self.contribution_upper_bound)
+            means.append(mean)
+            stds.append(std)
+        return np.stack(means), np.stack(stds)
+
+    def contribution_mean_and_std(self, samples):
+        """Mean and standard deviation of each contribution at the samples.
+
+        For CFBGP, those of the mixture over the hyperparameter samples.
+
+        Args:
+            samples (np.ndarray): Input samples of shape (num_samples, num_parameters)
+
+        Returns:
+            mean (np.ndarray): Means of shape (num_samples, num_contributions)
+            std (np.ndarray): Standard deviations of the same shape
+        """
+        mean, std = self._component_mean_and_std(samples)
+        mixture_mean = mean.mean(axis=1)
+        mixture_var = np.mean(std**2 + mean**2, axis=1) - mixture_mean**2
+        return mixture_mean.T, np.sqrt(np.maximum(mixture_var, 0.0)).T
+
+    @property
+    def is_trained(self):
+        """Whether ``initialize`` has trained the surrogate."""
+        return bool(self.fits)
+
+    def experiments_to_simulate(self, samples):
+        """Experiments whose contributions are not known well enough.
+
+        Without ``experiment_inputs``, before the first training, or without a simulation
+        threshold, all experiments are simulated.
+
+        Args:
+            samples (np.ndarray): Input samples of shape (num_samples, num_parameters)
+
+        Returns:
+            np.ndarray: Boolean array of shape (num_samples, num_experiments), or (num_samples, 1)
+                        for all experiments
+        """
+        if self.experiment_inputs is None or not self.is_trained or self.simulation_threshold <= 0:
+            return np.ones((len(samples), 1), dtype=bool)
+        _, std = self.contribution_mean_and_std(samples)
+        std = std.reshape(len(samples), -1, self.num_outputs_per_experiment)
+        std = np.sqrt(np.sum(std**2, axis=2))
+        return ~(std <= self.simulation_threshold)  # also simulate where the std is not finite
 
     def _evaluate(self, samples):
         """Evaluate model with current set of input samples.
@@ -317,7 +452,9 @@ class LogpdfGaussianProcess(Model):
         Returns:
             log_likelihood (np.ndarray): Approximation of log-likelihood values at input samples
         """
-        mean, std = self.regression.mean_and_std(samples)
+        mean, std = self._component_mean_and_std(samples)
+        mean = mean.sum(axis=0)
+        std = np.sqrt(np.sum(std**2, axis=0))
         if self.approx_type == "GPMAP-I":
             log_likelihood = mean[0]
         elif self.approx_type == "CGPMAP-II":

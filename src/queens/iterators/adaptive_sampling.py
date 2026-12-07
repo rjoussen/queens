@@ -60,8 +60,10 @@ class AdaptiveSampling(Iterator):
         visualization (obj, opt): Adaptive sampling visualization object
         x_train (np.ndarray): Training input samples
         x_train_new (np.ndarray): Newly drawn training samples
-        y_train (np.ndarray): Training log-likelihood values (shifted)
-        model_outputs (np.ndarray): Training model output samples
+        y_train (np.ndarray): Training log-likelihood values (shifted), NaN for samples whose
+                              experiments were not all simulated
+        model_outputs (np.ndarray): Training model output samples, NaN where an experiment was
+                                    not simulated
     """
 
     def __init__(
@@ -137,8 +139,9 @@ class AdaptiveSampling(Iterator):
             np.random.set_state(random_state)
 
             # After each SMC resampling, insert the evaluated training point of
-            # highest log likelihood if it is absent from the particles.
-            max_likelihood_sample = self.x_train[np.argmax(self.y_train[:, 0])]
+            # highest log likelihood if it is absent from the particles. The log likelihood is
+            # NaN where not all experiments were simulated.
+            max_likelihood_sample = self.x_train[np.nanargmax(self.y_train[:, 0])]
             self.solving_iterator.insert_sample_after_resampling(max_likelihood_sample)
 
             self.solving_iterator.core_run()
@@ -173,20 +176,25 @@ class AdaptiveSampling(Iterator):
         does not know well enough. Failed evaluations are filtered out.
         """
         experiments = self.model.experiments_to_simulate(self.x_train_new)
-        _logger.info("Simulating %i of %i experiments.", experiments.sum(), experiments.size)
+        _logger.info(
+            "Simulating %i of %i new samples.",
+            experiments.any(axis=1).sum(),
+            len(self.x_train_new),
+        )
         model_outputs = self.likelihood_model.evaluate_experiments(self.x_train_new, experiments)
         self.x_train = np.concatenate([self.x_train, self.x_train_new], axis=0)
         self.model_outputs = np.concatenate([self.model_outputs, model_outputs], axis=0)
         self._filter_failed_evaluations()
-        _logger.info("Total number of successful solver evaluations: %i", self.x_train.shape[0])
 
         self.model_outputs = self.likelihood_model.update_from_training_data(
             self.x_train, self.model_outputs, self.model
         )
+        self._filter_failed_evaluations()  # of experiments simulated for the update
+        _logger.info("Training samples: %i (successful)", self.x_train.shape[0])
         contributions = self.likelihood_model.shifted_log_likelihood_contributions(
             self.model_outputs
         )
-        self.y_train = contributions.sum(axis=1, keepdims=True)
+        self.y_train = contributions.sum(axis=1, keepdims=True)  # NaN if not fully simulated
         self.model.initialize(
             self.x_train, contributions, self.likelihood_model.shifted_log_likelihood_upper_bound()
         )

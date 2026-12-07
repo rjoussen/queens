@@ -74,7 +74,8 @@ class ScaledDiscrepancy(Likelihood):
     every experiment) and select those of its experiment itself.
 
     In the adaptive sampling, the surrogate selects the experiments to simulate: all of them, or
-    only those whose contributions it does not know yet. Experiments that were not simulated take
+    only those whose contributions it does not know yet, e.g., :class:`LogpdfGaussianProcess` with
+    ``experiment_inputs`` and a ``simulation_threshold``. Experiments that were not simulated take
     part in the choice of :math:`\theta^*` with the discrepancies predicted by the surrogate; once a
     sample with predicted discrepancies is the best one, these experiments are simulated, so the
     scales are always simulated discrepancies.
@@ -271,7 +272,7 @@ class ScaledDiscrepancy(Likelihood):
             model_outputs: Discrepancies of the training samples, NaN where not simulated
             surrogate: Surrogate of the log-likelihood. If it leaves experiments out, it has to
                 provide ``is_trained`` and predict their contributions with
-                ``contribution_mean_and_std``.
+                ``contribution_mean_and_std``, e.g., :class:`LogpdfGaussianProcess`.
 
         Returns:
             The discrepancies with the experiments simulated for the scales

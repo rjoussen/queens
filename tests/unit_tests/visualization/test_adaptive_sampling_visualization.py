@@ -85,6 +85,22 @@ def test_plot_saves_posterior_of_constant_particles(global_settings):
     assert _plot_file(global_settings).exists()
 
 
+def test_most_likely_sample_ignores_unknown_log_likelihood():
+    """Test that a sample with unknown log-likelihood is not chosen."""
+    results = _adaptive_sampling_results(num_parameters=2)
+    log_likelihood = np.full((8, 1), -3.0)
+    log_likelihood[0] = np.nan
+    log_likelihood[5] = -1.0
+    results["y_train"] = [log_likelihood]
+
+    figure = AdaptiveSamplingVisualization(
+        kde_num_points_1d=20, kde_num_points_2d=16, contour_levels=4
+    ).posterior_figure(results, 0, _parameters(2))
+
+    texts = [text.get_text() for legend in figure.legends for text in legend.get_texts()]
+    assert any("log-likelihood = -1" in text for text in texts)
+
+
 def test_failing_plot_logs_warning(global_settings, mocker, caplog):
     """Test that a failing plot is logged instead of raised."""
     mocker.patch.object(
