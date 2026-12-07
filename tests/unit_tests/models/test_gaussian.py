@@ -19,6 +19,7 @@ from collections import namedtuple
 import numpy as np
 import pytest
 from mock import Mock
+from scipy import stats
 
 from queens.distributions.normal import Normal
 from queens.models.likelihoods.gaussian import Gaussian
@@ -189,3 +190,45 @@ def test_grad(my_lik_model):
     grad = my_lik_model.grad(samples, upstream_gradient=upstream_gradient)
     expected_grad = np.array([[-42.2666153056, -41.2666153056], [-68.0000000000, -67.0000000000]])
     np.testing.assert_almost_equal(expected_grad, grad)
+
+
+def test_shifted_log_likelihood():
+    """Test that the shifted log-likelihood vanishes for zero residual."""
+    observations = np.array([1.0, 2.0, 3.0])
+    gauss_lik_obj = Gaussian(
+        forward_model=Mock(),
+        observations=observations,
+        noise_type="fixed_variance",
+        noise_value=0.5,
+    )
+    model_outputs = np.array([[1.0, 2.0, 3.0], [2.0, 2.0, 3.0]])
+
+    np.testing.assert_allclose(
+        gauss_lik_obj.shifted_log_likelihood_contributions(model_outputs), [[0.0], [-1.0]]
+    )
+    np.testing.assert_allclose(
+        gauss_lik_obj.shifted_log_likelihood_upper_bound(), -0.5 * stats.chi2(3).ppf(0.05)
+    )
+
+
+def test_adaptive_sampling_interface():
+    """Test the single experiment and the failed samples (NaN outputs)."""
+    forward_model = Mock()
+    model_outputs = np.array([[1.0, 2.0, 3.0], [np.nan, 2.0, 3.0]])
+    forward_model.evaluate.return_value = {"result": model_outputs}
+    gauss_lik_obj = Gaussian(
+        forward_model=forward_model,
+        observations=np.array([1.0, 2.0, 3.0]),
+        noise_type="fixed_variance",
+        noise_value=0.5,
+    )
+    samples = np.zeros((2, 1))
+
+    outputs = gauss_lik_obj.evaluate_experiments(samples, np.ones((2, 1), dtype=bool))
+
+    np.testing.assert_array_equal(outputs, model_outputs)
+    np.testing.assert_array_equal(gauss_lik_obj.failed_samples(outputs), [False, True])
+    assert gauss_lik_obj.update_from_training_data(samples, outputs[:1], None) is not None
+    np.testing.assert_allclose(
+        gauss_lik_obj.shifted_log_likelihood_contributions(outputs[:1] + [1.0, 0.0, 0.0]), [[-1.0]]
+    )

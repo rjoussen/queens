@@ -26,7 +26,6 @@ import jax.scipy as jsp
 import numpy as np
 import tensorflow_probability.substrates.jax as tfp
 from jax import jit, vmap
-from scipy import stats
 from sklearn.preprocessing import StandardScaler
 
 from queens.models._model import Model
@@ -102,8 +101,8 @@ class LogpdfGaussianProcess(Model):
         prior_rate (np.ndarray): Rates of exponential priors for hyperparameters
                                  [lengthscales, signal_std, noise_var]
         prior_gp_mean (float): Transformed prior GP mean. Range: [-1, 0]
-        upper_bound (float): Upper bound of the log-likelihood. If None provided, it is derived
-                             from the number of observations.
+        upper_bound (float): Upper bound of the log-likelihood. If None provided, the default upper
+                             bound of the likelihood model is used.
         quantile (float): Confidence quantile
         jitter (float): Nugget term for numerical stability of Cholesky decomposition
         regression (_Fit): Trained Gaussian process regression
@@ -135,8 +134,8 @@ class LogpdfGaussianProcess(Model):
             prior_rate (array-like, opt): Rates of exponential priors for hyperparameters
                                           [lengthscales, signal_std, noise_var]
             prior_gp_mean (float, opt): Transformed prior GP mean. Range: [-1, 0]
-            upper_bound (float, opt): Upper bound of the log-likelihood. If None provided, it is
-                                      derived from the number of observations.
+            upper_bound (float, opt): Upper bound of the log-likelihood. If None provided, the
+                                      default upper bound of the likelihood model is used.
             quantile (float, opt): Confidence quantile
             jitter (float, opt): Nugget term for numerical stability of Cholesky decomposition
         """
@@ -159,17 +158,21 @@ class LogpdfGaussianProcess(Model):
 
         super().__init__()
 
-    def initialize(self, x_train, y_train, num_observations):
-        """Train the Gaussian process.
+    def initialize(self, x_train, y_train, default_upper_bound):
+        """Train the Gaussian process on the log-likelihood.
 
         Args:
             x_train (np.ndarray): Training input samples
-            y_train (np.ndarray): Training log-likelihood values
-            num_observations (int): Number of observations
+            y_train (np.ndarray): Training log-likelihood values, or contributions to them of shape
+                                  (num_samples, num_contributions), which are summed
+            default_upper_bound (float): Upper bound of the log-likelihood that is used if no
+                                         upper bound was provided on construction
         """
-        x_train = x_train.reshape(y_train.size, -1)
+        y_train = np.asarray(y_train, dtype=float)
+        y_train = y_train.reshape(y_train.shape[0], -1).sum(axis=1)
+        x_train = np.asarray(x_train).reshape(y_train.size, -1)
         if self.upper_bound is None:
-            self.upper_bound = -0.5 * stats.chi2(num_observations).ppf(0.05)
+            self.upper_bound = default_upper_bound
         self.upper_bound = np.array(max(y_train.max(), self.upper_bound))
         _logger.info("Upper bound: %f", self.upper_bound)
 
@@ -293,6 +296,17 @@ class LogpdfGaussianProcess(Model):
             chol_k_train_train.T, jnp.linalg.solve(chol_k_train_train, y_train)
         )
         return chol_k_train_train, v_train
+
+    def experiments_to_simulate(self, samples):
+        """Experiments of the samples to simulate: all of them.
+
+        Args:
+            samples (np.ndarray): Input samples of shape (num_samples, num_parameters)
+
+        Returns:
+            np.ndarray: Boolean array of shape (num_samples, 1), true for all experiments
+        """
+        return np.ones((len(samples), 1), dtype=bool)
 
     def _evaluate(self, samples):
         """Evaluate model with current set of input samples.

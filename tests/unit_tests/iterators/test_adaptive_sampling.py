@@ -44,6 +44,9 @@ def create_adaptive_sampling_iterator(global_settings, parameters, initial_train
     # Mock the evaluate function of the surrogate
     surrogate = Mock(num_evaluations=0)
     surrogate.evaluate.side_effect = evaluate_surrogate
+    surrogate.experiments_to_simulate.side_effect = lambda samples: np.ones(
+        (len(samples), 1), dtype=bool
+    )
 
     # Mock the evaluate function of the forward model, output is (num_parameters + 1)-dimensional
     forward_model = Mock()
@@ -247,6 +250,34 @@ def test_core_run_plots_latest_iteration_after_restart(adaptive_sampling_iterato
     )
 
 
+def test_add_training_samples(adaptive_sampling_iterator):
+    """Test that the surrogate is trained on successful contributions."""
+    iterator = adaptive_sampling_iterator
+    iterator.x_train = np.array([[0.5, 0.6]])
+    iterator.model_outputs = np.array([[1.0, 2.0, 3.0]])
+    iterator.model.experiments_to_simulate.return_value = np.ones((2, 1), dtype=bool)
+    likelihood_model = Mock()
+    likelihood_model.failed_samples.side_effect = lambda outputs: np.isnan(outputs).any(axis=1)
+    iterator.likelihood_model = likelihood_model
+    likelihood_model.evaluate_experiments.return_value = np.array(
+        [[4.0, 5.0, 6.0], [np.nan, 5.0, 6.0]]
+    )
+    likelihood_model.update_from_training_data.side_effect = lambda x, outputs, surrogate: outputs
+    likelihood_model.shifted_log_likelihood_contributions.return_value = np.array([[-1.0], [-2.0]])
+    likelihood_model.shifted_log_likelihood_upper_bound.return_value = 0.0
+
+    iterator.add_training_samples()
+
+    np.testing.assert_array_equal(iterator.x_train, [[0.5, 0.6], [0.1, 0.2]])
+    np.testing.assert_array_equal(iterator.x_train_failed, [[0.3, 0.4]])
+    np.testing.assert_array_equal(
+        likelihood_model.shifted_log_likelihood_contributions.call_args.args[0],
+        [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
+    )
+    np.testing.assert_array_equal(iterator.y_train, [[-1.0], [-2.0]])
+    iterator.model.initialize.assert_called_once()
+
+
 def test_map_noise_from_all_successful_outputs(global_settings, default_parameters_uniform_2d):
     """Test that the MAP noise is estimated from all successful outputs."""
     observations = np.array([1.0, 2.0, 3.0])
@@ -255,8 +286,10 @@ def test_map_noise_from_all_successful_outputs(global_settings, default_paramete
         "result": np.array([[1.5, 2.0, 3.0], [np.nan, 2.0, 3.0]])
     }
     likelihood_model = Gaussian(forward_model, observations, noise_type="MAP_jeffrey_variance")
+    model = Mock()
+    model.experiments_to_simulate.return_value = np.ones((2, 1), dtype=bool)
     iterator = AdaptiveSampling(
-        model=Mock(),
+        model=model,
         parameters=default_parameters_uniform_2d,
         global_settings=global_settings,
         likelihood_model=likelihood_model,
@@ -265,15 +298,15 @@ def test_map_noise_from_all_successful_outputs(global_settings, default_paramete
         num_new_samples=2,
         num_steps=1,
     )
-    # State of the second step: one earlier output, the new samples already appended.
-    iterator.x_train = np.array([[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]])
+    # State of the second step: one earlier output.
+    iterator.x_train = np.array([[0.1, 0.2]])
     iterator.model_outputs = np.array([[1.0, 3.0, 3.0]])
 
-    log_likelihood = iterator.eval_log_likelihood()
+    iterator.add_training_samples()
 
     expected = Gaussian(Mock(), observations, noise_type="MAP_jeffrey_variance")
     expected.update_covariance(np.array([[1.0, 3.0, 3.0], [1.5, 2.0, 3.0]]))
     np.testing.assert_allclose(
         likelihood_model.normal_distribution.covariance, expected.normal_distribution.covariance
     )
-    assert np.isfinite(log_likelihood).all()
+    assert np.isfinite(iterator.y_train).all()

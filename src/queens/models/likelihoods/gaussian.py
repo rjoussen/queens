@@ -15,6 +15,7 @@
 """Gaussian likelihood."""
 
 import numpy as np
+from scipy import stats
 
 from queens.distributions.normal import Normal
 from queens.models.likelihoods._likelihood import Likelihood
@@ -116,8 +117,75 @@ class Gaussian(Likelihood):
 
         return {"result": log_likelihood}
 
+    # The following methods are the likelihood interface of the AdaptiveSampling iterator. For a
+    # Gaussian likelihood, the forward model is a single experiment that is always simulated.
+
+    def evaluate_experiments(self, samples, experiments):  # pylint: disable=unused-argument
+        """Evaluate the forward model at the samples (always simulated).
+
+        Args:
+            samples (np.ndarray): Samples of shape (num_samples, num_parameters)
+            experiments (np.ndarray): Experiments to simulate (ignored)
+
+        Returns:
+            np.ndarray: Forward model outputs of shape (num_samples, num_obs)
+        """
+        return self.forward_model.evaluate(samples)["result"]
+
+    def failed_samples(self, model_outputs):
+        """Samples whose forward model outputs contain NaN.
+
+        Args:
+            model_outputs (np.ndarray): Forward model outputs of shape (num_samples, num_obs)
+
+        Returns:
+            np.ndarray: Boolean array of shape (num_samples,)
+        """
+        return np.isnan(model_outputs).any(axis=1)
+
+    def update_from_training_data(
+        self, samples, model_outputs, surrogate
+    ):  # pylint: disable=unused-argument
+        """Update the MAP estimate of the noise from all training outputs.
+
+        Only for the MAP noise types; otherwise, nothing is updated.
+
+        Args:
+            samples (np.ndarray): Training samples (not used)
+            model_outputs (np.ndarray): Forward model outputs of the training samples
+            surrogate (Model): Surrogate of the log-likelihood (not used)
+
+        Returns:
+            np.ndarray: The unchanged forward model outputs
+        """
+        if self.noise_type.startswith("MAP"):
+            self.update_covariance(model_outputs)
+        return model_outputs
+
+    def shifted_log_likelihood_contributions(self, model_outputs):
+        """Shifted log-likelihood (zero at zero residual) as one contribution.
+
+        Args:
+            model_outputs (np.ndarray): Forward model outputs of shape (num_samples, num_obs)
+
+        Returns:
+            np.ndarray: Shifted log-likelihood of shape (num_samples, 1)
+        """
+        log_likelihood = self.normal_distribution.logpdf(model_outputs)
+        return (log_likelihood - self.normal_distribution.logpdf_const).reshape(-1, 1)
+
+    def shifted_log_likelihood_upper_bound(self):
+        """Upper bound of the shifted log-likelihood.
+
+        It is exceeded with a probability of 5% under the assumed noise.
+
+        Returns:
+            float: Upper bound of the shifted log-likelihood
+        """
+        return -0.5 * stats.chi2(self.observations.size).ppf(0.05)
+
     def grad(self, samples, upstream_gradient):
-        r"""Evaluate gradient of model w.r.t. current set of input samples.
+        r"""Evaluate the gradient with respect to the input samples.
 
         Consider current model f(x) with input samples x, and upstream function g(f). The provided
         upstream gradient is :math:`\frac{\partial g}{\partial f}` and the method returns

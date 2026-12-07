@@ -33,8 +33,24 @@ jax.config.update("jax_enable_x64", True)
 class AdaptiveSampling(Iterator):
     """Adaptive sampling iterator.
 
+    The likelihood model is split into contributions, e.g., one per experiment, which the
+    surrogate model (``model``) learns from the training samples. The likelihood model has to
+    provide (as :class:`Gaussian` does):
+
+    - ``evaluate_experiments(samples, experiments)``: forward model outputs of the selected
+      experiments, NaN for experiments that are not simulated
+    - ``failed_samples(model_outputs)``: samples that are dropped from the training data
+    - ``update_from_training_data(samples, model_outputs, surrogate)``: update of the likelihood
+      model's own parameters (noise, scales); returns the possibly completed model outputs
+    - ``shifted_log_likelihood_contributions(model_outputs)``: contributions of shape
+      (num_samples, num_contributions), NaN where not simulated
+    - ``shifted_log_likelihood_upper_bound()``: default upper bound for the surrogate
+
+    The surrogate model has to provide ``initialize(x_train, contributions, upper_bound)`` and
+    ``experiments_to_simulate(samples)`` (see :class:`LogpdfGaussianProcess`).
+
     Attributes:
-        likelihood_model (Model): Likelihood model (Only Gaussian Likelihood supported)
+        likelihood_model (Model): Likelihood model, e.g., Gaussian
         solving_iterator (SequentialMonteCarloChopin): Iterator to solve inverse problem
         num_new_samples (int): Number of new training samples in each adaptive step
         num_steps (int): Number of adaptive sampling steps
@@ -44,7 +60,7 @@ class AdaptiveSampling(Iterator):
         visualization (obj, opt): Adaptive sampling visualization object
         x_train (np.ndarray): Training input samples
         x_train_new (np.ndarray): Newly drawn training samples
-        y_train (np.ndarray): Training likelihood output samples
+        y_train (np.ndarray): Training log-likelihood values (shifted)
         model_outputs (np.ndarray): Training model output samples
     """
 
@@ -70,7 +86,7 @@ class AdaptiveSampling(Iterator):
             parameters (Parameters): Parameters object.
             global_settings (GlobalSettings): settings of the QUEENS experiment including its name
                                               and the output directory.
-            likelihood_model (Model): Likelihood model (Only Gaussian Likelihood supported).
+            likelihood_model (Model): Likelihood model, e.g., Gaussian
             initial_train_samples (np.ndarray): Initial training samples for surrogate model.
             solving_iterator: Iterator to solve inverse problem.
             num_new_samples (int): Number of new training samples in each adaptive step.
@@ -114,12 +130,7 @@ class AdaptiveSampling(Iterator):
         """Core run."""
         for i in range(self.num_steps):
             _logger.info("Step: %i / %i", i + 1, self.num_steps)
-            self.x_train = np.concatenate([self.x_train, self.x_train_new], axis=0)
-            self.y_train = self.eval_log_likelihood().reshape(-1, 1)
-            _logger.info("Total number of successful solver evaluations: %i", self.x_train.shape[0])
-            self.model.initialize(
-                self.x_train, self.y_train, self.likelihood_model.observations.size
-            )
+            self.add_training_samples()
 
             random_state = np.random.get_state()
             self.solving_iterator.pre_run()  # We don't want that the random seed is set here.
@@ -154,33 +165,41 @@ class AdaptiveSampling(Iterator):
                 )
                 break
 
-    def eval_log_likelihood(self):
-        """Evaluate log likelihood.
+    def add_training_samples(self):
+        """Simulate the new samples and train the surrogate on all samples.
 
-        Failed forward model evaluations (NaN in model outputs) are filtered out.
-
-        Returns:
-            log_likelihood (np.ndarray): Log likelihood
+        The surrogate selects the experiments of the new samples to
+        simulate, e.g., all of them or only those whose contributions it
+        does not know well enough. Failed evaluations are filtered out.
         """
-        model_output = self.likelihood_model.forward_model.evaluate(self.x_train_new)["result"]
-        self.model_outputs = np.concatenate([self.model_outputs, model_output], axis=0)
-        # filter failed evaluations from model outputs and x_train
+        experiments = self.model.experiments_to_simulate(self.x_train_new)
+        _logger.info("Simulating %i of %i experiments.", experiments.sum(), experiments.size)
+        model_outputs = self.likelihood_model.evaluate_experiments(self.x_train_new, experiments)
+        self.x_train = np.concatenate([self.x_train, self.x_train_new], axis=0)
+        self.model_outputs = np.concatenate([self.model_outputs, model_outputs], axis=0)
         self._filter_failed_evaluations()
-        if self.likelihood_model.noise_type.startswith("MAP"):
-            self.likelihood_model.update_covariance(self.model_outputs)
-        log_likelihood = self.likelihood_model.normal_distribution.logpdf(self.model_outputs)
-        log_likelihood -= self.likelihood_model.normal_distribution.logpdf_const
-        return log_likelihood
+        _logger.info("Total number of successful solver evaluations: %i", self.x_train.shape[0])
+
+        self.model_outputs = self.likelihood_model.update_from_training_data(
+            self.x_train, self.model_outputs, self.model
+        )
+        contributions = self.likelihood_model.shifted_log_likelihood_contributions(
+            self.model_outputs
+        )
+        self.y_train = contributions.sum(axis=1, keepdims=True)
+        self.model.initialize(
+            self.x_train, contributions, self.likelihood_model.shifted_log_likelihood_upper_bound()
+        )
 
     def _filter_failed_evaluations(self):
-        """Filter failed evaluations (where model_outputs contains NaN).
+        """Filter failed evaluations, as defined by the likelihood model.
 
-        Removes outputs with NaN from self.model_outputs and the
+        Removes failed outputs from self.model_outputs and the
         corresponding entries in self.x_train. The removed entries are
         stored in self.model_outputs_failed and self.x_train_failed.
         """
         # Boolean masks
-        mask_nan = np.isnan(self.model_outputs).any(axis=1)
+        mask_nan = self.likelihood_model.failed_samples(self.model_outputs)
         mask_no_nan = ~mask_nan
 
         # If any failures occurred
