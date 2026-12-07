@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 
 from queens.distributions.normal import Normal
-from queens.iterators.adaptive_sampling import AdaptiveSampling
+from queens.iterators.adaptive_sampling import AdaptiveSampling, normalized_ess
 from queens.iterators.sequential_monte_carlo_chopin import SequentialMonteCarloChopin
 from queens.models.likelihoods.gaussian import Gaussian
 from queens.models.likelihoods.scaled_discrepancy import ScaledDiscrepancy
@@ -44,7 +44,7 @@ def create_adaptive_sampling_iterator(global_settings, parameters, initial_train
         return {"result": log_likelihood.reshape(-1, 1)}
 
     # Mock the evaluate function of the surrogate
-    surrogate = Mock(num_evaluations=0)
+    surrogate = Mock(num_evaluations=0, is_trained=False)
     surrogate.evaluate.side_effect = evaluate_surrogate
     surrogate.experiments_to_simulate.side_effect = lambda samples: np.ones(
         (len(samples), 1), dtype=bool
@@ -280,6 +280,173 @@ def test_add_training_samples(adaptive_sampling_iterator):
     iterator.model.initialize.assert_called_once()
 
 
+def test_prediction_error(adaptive_sampling_iterator):
+    """Test the prediction errors at the new samples that were simulated."""
+    iterator = adaptive_sampling_iterator
+    iterator.x_train = np.array([[0.5, 0.6]])
+    iterator.model_outputs = np.ones((1, 3))
+    iterator.x_train_new = np.array([[0.1, 0.2], [0.3, 0.4], [0.7, 0.8], [0.9, 1.0]])
+    iterator.model.is_trained = True
+    iterator.model.contribution_mean_and_std.return_value = (
+        np.array([[-0.4, -1.0, -1.5], [0.0, 0.0, 0.0], [-1.2, -3.0, -3.0], [0.0, 0.0, 0.0]]),
+        np.ones((4, 3)),
+    )
+    likelihood_model = Mock()
+    likelihood_model.failed_samples.side_effect = lambda outputs: np.isinf(outputs).any(axis=1)
+    iterator.likelihood_model = likelihood_model
+    # Sample 1 fails, sample 2 simulates one experiment, sample 3 none.
+    likelihood_model.evaluate_experiments.return_value = np.array(
+        [[1.0, 1.0, 1.0], [np.inf, 1.0, 1.0], [1.0, np.nan, np.nan], [np.nan, np.nan, np.nan]]
+    )
+    likelihood_model.update_from_training_data.side_effect = lambda x, outputs, surrogate: outputs
+    likelihood_model.shifted_log_likelihood_contributions.return_value = np.array(
+        [
+            [-1.0, -1.0, -1.0],
+            [-0.5, -1.0, -2.0],
+            [-0.2, np.nan, np.nan],
+            [np.nan, np.nan, np.nan],
+        ]
+    )
+    likelihood_model.shifted_log_likelihood_upper_bound.return_value = 0.0
+
+    iterator.add_training_samples()
+
+    np.testing.assert_allclose(iterator.prediction_error, [-0.6, 1.0])
+    assert iterator.prediction_ess == pytest.approx(normalized_ess(np.array([-0.6, 1.0])))
+
+
+def test_normalized_ess():
+    """Test the normalized effective sample size."""
+    assert normalized_ess(np.array([])) == 1.0
+    assert normalized_ess(np.full(4, 0.3)) == pytest.approx(1.0)
+    assert normalized_ess(np.array([0.0, -np.inf, -np.inf, -np.inf])) == pytest.approx(0.25)
+
+
+def test_conditional_ess():
+    """Test the normalized ESS of particles that already carry weights."""
+    previous_weights = np.array([0.5, 0.3, 0.2, 0.0])
+    # Incremental weights that even out the previous weights still lower the ESS.
+    evening_out = -np.log([0.5, 0.3, 0.2, 1.0])
+    assert normalized_ess(evening_out, previous_weights) == pytest.approx(9 / (2 + 10 / 3 + 5))
+    # Constant incremental weights where the previous weights are positive leave it at 1.
+    assert normalized_ess(np.array([1.0, 1.0, 1.0, 50.0]), previous_weights) == pytest.approx(1.0)
+    # A shift of a standard normal by delta gives exp(-delta^2).
+    x = np.linspace(-10.0, 10.0, 2001)
+    delta = 0.5
+    assert normalized_ess(delta * x, np.exp(-0.5 * x**2)) == pytest.approx(np.exp(-(delta**2)))
+
+
+def test_posterior_change_ess(adaptive_sampling_iterator):
+    """Test the posterior change by the update of the surrogate."""
+    iterator = adaptive_sampling_iterator
+    iterator.particles = np.array([[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]])
+    iterator.weights = np.array([0.5, 0.3, 0.2])
+    iterator.x_train_new = np.array([[0.7, 0.8]])
+    iterator.model.is_trained = True
+    iterator.model.contribution_mean_and_std.return_value = (np.zeros((1, 1)), np.ones((1, 1)))
+    before, after = np.array([-1.0, -2.0, -3.0]), np.array([-1.0, -1.0, -1.0])
+    iterator.model.evaluate.side_effect = [{"result": before}, {"result": after}]
+    likelihood_model = Mock()
+    likelihood_model.failed_samples.side_effect = lambda outputs: np.isnan(outputs).any(axis=1)
+    likelihood_model.evaluate_experiments.return_value = np.ones((1, 3))
+    likelihood_model.update_from_training_data.side_effect = lambda x, outputs, surrogate: outputs
+    likelihood_model.shifted_log_likelihood_contributions.return_value = np.array([[-1.0]])
+    likelihood_model.shifted_log_likelihood_upper_bound.return_value = 0.0
+    iterator.likelihood_model = likelihood_model
+
+    iterator.add_training_samples()
+
+    # The particles are evaluated before and after the training.
+    assert iterator.model.evaluate.call_count == 2
+    iterator.model.initialize.assert_called_once()
+    assert iterator.posterior_change_ess == pytest.approx(
+        normalized_ess(after - before, iterator.weights)
+    )
+    assert iterator.posterior_change_ess < 1.0
+
+
+def test_no_posterior_change_without_trained_surrogate(adaptive_sampling_iterator):
+    """Test that the first step has no posterior change."""
+    iterator = adaptive_sampling_iterator
+    iterator.particles = np.array([[0.1, 0.2]])
+    iterator.weights = np.array([1.0])
+    likelihood_model = Mock()
+    likelihood_model.failed_samples.side_effect = lambda outputs: np.isnan(outputs).any(axis=1)
+    likelihood_model.evaluate_experiments.return_value = np.ones((2, 3))
+    likelihood_model.update_from_training_data.side_effect = lambda x, outputs, surrogate: outputs
+    likelihood_model.shifted_log_likelihood_contributions.return_value = np.array([[-1.0], [-2.0]])
+    likelihood_model.shifted_log_likelihood_upper_bound.return_value = 0.0
+    iterator.likelihood_model = likelihood_model
+
+    iterator.add_training_samples()
+
+    assert iterator.posterior_change_ess is None
+    iterator.model.evaluate.assert_not_called()
+
+
+def test_ess_converged(adaptive_sampling_iterator):
+    """Test that the given criteria must be met in two consecutive steps."""
+    iterator = adaptive_sampling_iterator
+
+    def converged(posterior_change_ess, prediction_ess):
+        results = {"posterior_change_ess": posterior_change_ess, "prediction_ess": prediction_ess}
+        return iterator.ess_converged(results)
+
+    assert not converged([0.9, 0.9], [0.9, 0.9])  # no criterion given
+
+    iterator.posterior_change_ess_criterion = 0.8
+    assert converged([0.5, 0.9, 0.9], [None, 0.9, 0.1])
+    assert not converged([0.9], [0.9])
+    assert not converged([None, 0.9], [None, 0.9])
+    assert not converged([0.9, 0.7], [0.9, 0.9])
+
+    iterator.prediction_ess_criterion = 0.5
+    assert converged([0.9, 0.9], [0.6, 1.0])
+    assert not converged([0.9, 0.9], [0.6, 0.4])
+
+
+def mock_steps(iterator, cs_div, results):
+    """Mock everything in core_run except the stopping."""
+    iterator.x_train = np.array([[0.1, 0.2]])
+    iterator.y_train = np.array([[-1.0]])
+    iterator.add_training_samples = Mock()
+    iterator.solving_iterator = Mock(spec=SequentialMonteCarloChopin)
+    iterator.solving_iterator.get_particles_and_weights.return_value = (
+        np.array([[0.1, 0.2], [0.3, 0.4]]),
+        np.array([0.5, 0.5]),
+        np.array([0.0, 0.0]),
+    )
+    iterator.choose_new_samples = Mock(return_value=np.array([[0.3, 0.4]]))
+    iterator.write_results = Mock(return_value=(cs_div, results))
+
+
+def test_core_run_stops_by_ess(adaptive_sampling_iterator):
+    """Test that the sampling stops once the ESS criteria are met."""
+    iterator = adaptive_sampling_iterator
+    iterator.num_steps = 5
+    iterator.posterior_change_ess_criterion = 0.8
+    iterator.prediction_ess_criterion = 0.5
+    results = {"posterior_change_ess": [0.9, 0.95], "prediction_ess": [0.6, 0.7]}
+    mock_steps(iterator, 1.0, results)
+
+    iterator.core_run()
+
+    iterator.write_results.assert_called_once()
+    np.testing.assert_array_equal(iterator.particles, [[0.1, 0.2], [0.3, 0.4]])
+
+
+def test_core_run_without_cs_div_criterion(adaptive_sampling_iterator):
+    """Test that a disabled CS divergence does not stop the sampling."""
+    iterator = adaptive_sampling_iterator
+    iterator.num_steps = 3
+    iterator.cs_div_criterion = None
+    mock_steps(iterator, 0.0, {"posterior_change_ess": [], "prediction_ess": []})
+
+    iterator.core_run()
+
+    assert iterator.write_results.call_count == 3
+
+
 def test_map_noise_from_all_successful_outputs(global_settings, default_parameters_uniform_2d):
     """Test that the MAP noise is estimated from all successful outputs."""
     observations = np.array([1.0, 2.0, 3.0])
@@ -288,7 +455,7 @@ def test_map_noise_from_all_successful_outputs(global_settings, default_paramete
         "result": np.array([[1.5, 2.0, 3.0], [np.nan, 2.0, 3.0]])
     }
     likelihood_model = Gaussian(forward_model, observations, noise_type="MAP_jeffrey_variance")
-    model = Mock()
+    model = Mock(is_trained=False)
     model.experiments_to_simulate.return_value = np.ones((2, 1), dtype=bool)
     iterator = AdaptiveSampling(
         model=model,

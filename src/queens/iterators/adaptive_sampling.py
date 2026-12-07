@@ -31,7 +31,7 @@ jax.config.update("jax_enable_x64", True)
 
 
 class AdaptiveSampling(Iterator):
-    """Adaptive sampling iterator.
+    r"""Adaptive sampling iterator.
 
     The likelihood model is split into contributions, e.g., one per experiment, which the
     surrogate model (``model``) learns from the training samples. The likelihood model has to
@@ -46,8 +46,23 @@ class AdaptiveSampling(Iterator):
       (num_samples, num_contributions), NaN where not simulated
     - ``shifted_log_likelihood_upper_bound()``: default upper bound for the surrogate
 
-    The surrogate model has to provide ``initialize(x_train, contributions, upper_bound)`` and
-    ``experiments_to_simulate(samples)`` (see :class:`LogpdfGaussianProcess`).
+    The surrogate model has to provide ``initialize(x_train, contributions, upper_bound)``,
+    ``experiments_to_simulate(samples)``, ``is_trained`` and
+    ``contribution_mean_and_std(samples)`` (see :class:`LogpdfGaussianProcess`).
+
+    Two diagnostics are stored in every step, both the normalized effective sample size (ESS/N) of
+    importance weights, so that they do not depend on the units of the log-likelihood:
+
+    - ``posterior_change_ess``: the conditional ESS of the weighted particles of the previous step,
+      reweighted by the change of the surrogate due to the update (see :func:`normalized_ess`);
+      1 means that the update did not change the posterior, a shift of the posterior by
+      :math:`\delta` standard deviations gives about :math:`e^{-\delta^2}`.
+    - ``prediction_ess``: the new samples, which are drawn from the posterior of the surrogate,
+      weighted by their prediction errors (simulated minus predicted log-likelihood, summed over
+      the simulated contributions); 1 means that the simulations confirm the posterior.
+
+    The adaptive sampling stops once both meet their criterion in two consecutive steps, or once
+    the Cauchy-Schwarz divergence between consecutive posteriors falls below ``cs_div_criterion``.
 
     Attributes:
         likelihood_model (Model): Likelihood model providing the interface above
@@ -56,8 +71,17 @@ class AdaptiveSampling(Iterator):
         num_steps (int): Number of adaptive sampling steps
         seed (int, opt): Seed for random number generation
         restart_file (str, opt): Result file path for restarts
-        cs_div_criterion (float): Cauchy-Schwarz divergence stopping criterion threshold
+        cs_div_criterion (float): Cauchy-Schwarz divergence stopping criterion threshold, None
+                                  for no stopping by the Cauchy-Schwarz divergence
+        posterior_change_ess_criterion (float): Minimum ``posterior_change_ess``, None for none
+        prediction_ess_criterion (float): Minimum ``prediction_ess``, None for none
         visualization (obj, opt): Adaptive sampling visualization object
+        prediction_error (np.ndarray): Prediction errors at the new samples of the current step,
+                                       None if the surrogate was not trained before the step
+        posterior_change_ess (float): See above; None if the surrogate was not trained before
+        prediction_ess (float): See above; None if the surrogate was not trained before
+        particles (np.ndarray): Particles of the last posterior, None before the first one
+        weights (np.ndarray): Weights of these particles
         x_train (np.ndarray): Training input samples
         x_train_new (np.ndarray): Newly drawn training samples
         y_train (np.ndarray): Training log-likelihood values (shifted), NaN for samples whose
@@ -79,6 +103,8 @@ class AdaptiveSampling(Iterator):
         seed=41,
         restart_file=None,
         cs_div_criterion=0.01,
+        posterior_change_ess_criterion=None,
+        prediction_ess_criterion=None,
         visualization: AdaptiveSamplingVisualization | None = None,
     ):
         """Initialise AdaptiveSampling.
@@ -95,7 +121,12 @@ class AdaptiveSampling(Iterator):
             num_steps (int): Number of adaptive sampling steps.
             seed (int, opt): Seed for random number generation.
             restart_file (str, opt): Result file path for restarts.
-            cs_div_criterion (float): Cauchy-Schwarz divergence stopping criterion threshold.
+            cs_div_criterion (float, opt): Cauchy-Schwarz divergence stopping criterion threshold,
+                None to not stop by it.
+            posterior_change_ess_criterion (float, opt): Minimum ``posterior_change_ess`` in two
+                consecutive steps, e.g., 0.8; None for no criterion
+            prediction_ess_criterion (float, opt): Minimum ``prediction_ess`` in two consecutive
+                steps, e.g., 0.5; None for no criterion
             visualization (obj, opt): Visualization object
         """
         if not isinstance(solving_iterator, SequentialMonteCarloChopin):
@@ -116,6 +147,13 @@ class AdaptiveSampling(Iterator):
         self.model_outputs = np.empty((0, self.likelihood_model.observations.size))
         self.model_outputs_failed = np.empty((0, self.likelihood_model.observations.size))
         self.visualization = visualization
+        self.posterior_change_ess_criterion = posterior_change_ess_criterion
+        self.prediction_ess_criterion = prediction_ess_criterion
+        self.prediction_error = None
+        self.posterior_change_ess = None
+        self.prediction_ess = None
+        self.particles = None
+        self.weights = None
 
     def pre_run(self):
         """Pre run."""
@@ -147,6 +185,7 @@ class AdaptiveSampling(Iterator):
             self.solving_iterator.core_run()
 
             particles, weights, log_posterior = self.solving_iterator.get_particles_and_weights()
+            self.particles, self.weights = particles, weights
             self.x_train_new = self.choose_new_samples(particles, weights)
 
             cs_div, results = self.write_results(particles, weights, log_posterior, i)
@@ -159,13 +198,16 @@ class AdaptiveSampling(Iterator):
                     global_settings=self.global_settings,
                 )
 
-            if cs_div < self.cs_div_criterion:
+            if self.cs_div_criterion is not None and cs_div < self.cs_div_criterion:
                 _logger.info(
                     "Cauchy-Schwarz divergence criterion reached (%f < %f). Stopping adaptive "
                     "sampling.",
                     cs_div,
                     self.cs_div_criterion,
                 )
+                break
+            if self.ess_converged(results):
+                _logger.info("ESS criteria met. Stopping adaptive sampling.")
                 break
 
     def add_training_samples(self):
@@ -176,6 +218,12 @@ class AdaptiveSampling(Iterator):
         does not know well enough. Failed evaluations are filtered out.
         """
         experiments = self.model.experiments_to_simulate(self.x_train_new)
+        predicted, log_likelihood_before = None, None
+        if self.model.is_trained:
+            predicted = self.model.contribution_mean_and_std(self.x_train_new)[0]
+            if self.particles is not None:
+                log_likelihood_before = self.model.evaluate(self.particles)["result"]
+        x_train_new = self.x_train_new
         _logger.info(
             "Simulating %i of %i new samples.",
             experiments.any(axis=1).sum(),
@@ -195,8 +243,71 @@ class AdaptiveSampling(Iterator):
             self.model_outputs
         )
         self.y_train = contributions.sum(axis=1, keepdims=True)  # NaN if not fully simulated
+        self.prediction_error, self.prediction_ess = None, None
+        if predicted is not None:
+            self.prediction_error = self._prediction_error(x_train_new, predicted, contributions)
+            errors = self.prediction_error  # none if nothing was simulated: ESS/N of 1
+            self.prediction_ess = normalized_ess(errors)
         self.model.initialize(
             self.x_train, contributions, self.likelihood_model.shifted_log_likelihood_upper_bound()
+        )
+        self.posterior_change_ess = None
+        if log_likelihood_before is not None:
+            change = self.model.evaluate(self.particles)["result"] - log_likelihood_before
+            self.posterior_change_ess = normalized_ess(change, self.weights)
+            _logger.info("Posterior change ESS: %.3f", self.posterior_change_ess)
+
+    def _prediction_error(self, x_train_new, predicted, contributions):
+        """Prediction errors at the successfully simulated new samples.
+
+        Args:
+            x_train_new (np.ndarray): New samples of shape (num_new_samples, num_parameters)
+            predicted (np.ndarray): Predicted contributions at the new samples
+            contributions (np.ndarray): Contributions at all training samples, NaN where not
+                                        simulated
+
+        Returns:
+            np.ndarray: Simulated minus predicted log-likelihood, summed over the simulated
+                        contributions, of the new samples with at least one simulated
+                        contribution
+        """
+        predicted = np.asarray(predicted).reshape(len(x_train_new), -1)
+        if predicted.shape[1] != contributions.shape[1]:  # surrogate of the sum
+            contributions = contributions.sum(axis=1, keepdims=True)
+        is_new = (self.x_train[:, np.newaxis, :] == x_train_new[np.newaxis, :, :]).all(axis=2)
+        train_index, new_index = np.nonzero(is_new)
+        difference = contributions[train_index] - predicted[new_index]
+        simulated = ~np.isnan(difference)
+        errors = np.where(simulated, difference, 0.0).sum(axis=1)[simulated.any(axis=1)]
+        if errors.size > 0:
+            _logger.info(
+                "Prediction errors at %i new samples: median %.3g, max %.3g",
+                errors.size,
+                np.median(np.abs(errors)),
+                np.max(np.abs(errors)),
+            )
+        return errors
+
+    def ess_converged(self, results):
+        """Whether the last two steps meet every given ESS criterion.
+
+        Args:
+            results (dict): All results stored so far
+
+        Returns:
+            bool: True if at least one ESS criterion is given and all given ones are met
+        """
+        checks = [
+            (criterion, results[key][-2:])
+            for criterion, key in [
+                (self.posterior_change_ess_criterion, "posterior_change_ess"),
+                (self.prediction_ess_criterion, "prediction_ess"),
+            ]
+            if criterion is not None
+        ]
+        return bool(checks) and all(
+            len(values) == 2 and None not in values and min(values) >= criterion
+            for criterion, values in checks
         )
 
     def _filter_failed_evaluations(self):
@@ -303,6 +414,9 @@ class AdaptiveSampling(Iterator):
                 "weights": [],
                 "log_posterior": [],
                 "cs_div": [],
+                "prediction_error": [],
+                "posterior_change_ess": [],
+                "prediction_ess": [],
             }
             cs_div = np.nan
         else:
@@ -326,6 +440,11 @@ class AdaptiveSampling(Iterator):
         results["weights"].append(weights)
         results["log_posterior"].append(log_posterior)
         results["cs_div"].append(cs_div)
+        # results of runs before these diagnostics were stored have none
+        num_steps_before = len(results["cs_div"]) - 1
+        for key in ["prediction_error", "posterior_change_ess", "prediction_ess"]:
+            results.setdefault(key, [None] * num_steps_before)
+            results[key].append(getattr(self, key))
 
         write_pickle(results, result_file)
 
@@ -333,6 +452,38 @@ class AdaptiveSampling(Iterator):
 
     def post_run(self):
         """Post run."""
+
+
+def normalized_ess(log_weights, previous_weights=None):
+    r"""Normalized effective sample size of importance weights.
+
+    For particles that already carry weights :math:`W_i` (normalized to sum to 1), this is the
+    conditional ESS of Zhou, Johansen and Aston (2016, J. Comput. Graph. Stat. 25(3)) of the
+    incremental weights :math:`w_i`:
+
+    .. math::
+        \frac{\left(\sum_i W_i w_i\right)^2}{\sum_i W_i w_i^2}
+        \approx \frac{1}{1 + \chi^2(\pi \| \pi_{\text{previous}})}.
+
+    By the Cauchy-Schwarz inequality, it lies in (0, 1] for any :math:`W_i` and is 1 only if the
+    :math:`w_i` are equal wherever :math:`W_i > 0`. Without previous weights, it is the usual ESS/N.
+
+    Args:
+        log_weights (np.ndarray): Logarithms of the (incremental) importance weights
+        previous_weights (np.ndarray, opt): Non-negative weights of the particles, uniform if None
+
+    Returns:
+        float: Normalized ESS in (0, 1]; 1 for no particles
+    """
+    log_weights = np.asarray(log_weights, dtype=float)
+    if log_weights.size == 0:
+        return 1.0
+    if previous_weights is None:
+        previous_weights = np.ones(log_weights.size)
+    positive = previous_weights > 0
+    previous = previous_weights[positive] / np.sum(previous_weights[positive])
+    weights = np.exp(log_weights[positive] - np.max(log_weights[positive]))
+    return float(np.sum(previous * weights) ** 2 / np.sum(previous * weights**2))
 
 
 @jit
