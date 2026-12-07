@@ -23,6 +23,8 @@ from queens.distributions.normal import Normal
 from queens.iterators.adaptive_sampling import AdaptiveSampling
 from queens.iterators.sequential_monte_carlo_chopin import SequentialMonteCarloChopin
 from queens.models.likelihoods.gaussian import Gaussian
+from queens.models.likelihoods.scaled_discrepancy import ScaledDiscrepancy
+from queens.models.logpdf_gaussian_process import LogpdfGaussianProcess
 from queens.parameters.parameters import Parameters
 from queens.utils.io import load_result
 
@@ -310,3 +312,57 @@ def test_map_noise_from_all_successful_outputs(global_settings, default_paramete
         likelihood_model.normal_distribution.covariance, expected.normal_distribution.covariance
     )
     assert np.isfinite(iterator.y_train).all()
+
+
+def experiment_inputs(samples):
+    """Experiment k sees the shared first input and its own input k + 1."""
+    return [samples[:, [0, k + 1]] for k in range(3)]
+
+
+def discrepancy_of(stacked):
+    """|shared - 1| + |own - k| for experiment k; NaN if shared < 0."""
+    discrepancy = np.abs(stacked[:, 1] - 1.0) + np.abs(stacked[:, 2] - stacked[:, 0])
+    return np.where(stacked[:, 1] < 0, np.nan, discrepancy)
+
+
+def adaptive_sampling_of(likelihood_model, model, initial_train_samples, parameters, settings):
+    """Adaptive sampling with real likelihood and surrogate, no solver."""
+    iterator = AdaptiveSampling(
+        model=model,
+        parameters=parameters,
+        global_settings=settings,
+        likelihood_model=likelihood_model,
+        initial_train_samples=initial_train_samples,
+        solving_iterator=Mock(spec=SequentialMonteCarloChopin),
+        num_new_samples=2,
+        num_steps=1,
+    )
+    iterator.x_train = np.empty((0, initial_train_samples.shape[1]))
+    iterator.x_train_failed = np.empty((0, initial_train_samples.shape[1]))
+    return iterator
+
+
+def test_scaled_discrepancy_with_plain_surrogate(global_settings, default_parameters_uniform_2d):
+    """Test that a plain surrogate simulates everything and drops failures."""
+    forward_model = Mock()
+    forward_model.evaluate.side_effect = lambda stacked: {"result": discrepancy_of(stacked)}
+    likelihood_model = ScaledDiscrepancy(forward_model, experiment_inputs, 3)
+    samples = np.random.default_rng(0).uniform(0.0, 2.0, size=(8, 4))
+    samples[0, 0] = -1.0  # fails
+    iterator = adaptive_sampling_of(
+        likelihood_model,
+        LogpdfGaussianProcess("GPMAP-I"),
+        samples,
+        default_parameters_uniform_2d,
+        global_settings,
+    )
+
+    iterator.add_training_samples()
+
+    np.testing.assert_array_equal(iterator.x_train_failed, samples[:1])
+    assert np.isfinite(iterator.model_outputs).all()
+    fit = iterator.model.regression
+    assert fit.x_train.shape[0] == 7
+    np.testing.assert_allclose(
+        (fit.y_train[:, 0] + iterator.model.prior_gp_mean) * fit.scaler_y, iterator.y_train[:, 0]
+    )

@@ -35,7 +35,7 @@ class AdaptiveSampling(Iterator):
 
     The likelihood model is split into contributions, e.g., one per experiment, which the
     surrogate model (``model``) learns from the training samples. The likelihood model has to
-    provide (as :class:`Gaussian` does):
+    provide (as :class:`Gaussian` and :class:`ScaledDiscrepancy` do):
 
     - ``evaluate_experiments(samples, experiments)``: forward model outputs of the selected
       experiments, NaN for experiments that are not simulated
@@ -50,7 +50,7 @@ class AdaptiveSampling(Iterator):
     ``experiments_to_simulate(samples)`` (see :class:`LogpdfGaussianProcess`).
 
     Attributes:
-        likelihood_model (Model): Likelihood model, e.g., Gaussian
+        likelihood_model (Model): Likelihood model providing the interface above
         solving_iterator (SequentialMonteCarloChopin): Iterator to solve inverse problem
         num_new_samples (int): Number of new training samples in each adaptive step
         num_steps (int): Number of adaptive sampling steps
@@ -86,7 +86,7 @@ class AdaptiveSampling(Iterator):
             parameters (Parameters): Parameters object.
             global_settings (GlobalSettings): settings of the QUEENS experiment including its name
                                               and the output directory.
-            likelihood_model (Model): Likelihood model, e.g., Gaussian
+            likelihood_model (Model): Likelihood model providing the interface described above
             initial_train_samples (np.ndarray): Initial training samples for surrogate model.
             solving_iterator: Iterator to solve inverse problem.
             num_new_samples (int): Number of new training samples in each adaptive step.
