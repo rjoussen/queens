@@ -12,10 +12,12 @@
 # should have received a copy of the GNU Lesser General Public License along with QUEENS. If not,
 # see <https://www.gnu.org/licenses/>.
 #
-"""GPLogpdf model."""
+"""Gaussian process surrogate of a log-likelihood."""
 
 import logging
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from functools import partial
 
 import jax
@@ -25,6 +27,7 @@ import numpy as np
 import tensorflow_probability.substrates.jax as tfp
 from jax import jit, vmap
 from scipy import stats
+from sklearn.preprocessing import StandardScaler
 
 from queens.models._model import Model
 from queens.utils import jax_minimize_wrapper
@@ -35,37 +38,77 @@ _logger = logging.getLogger(__name__)
 jax.config.update("jax_enable_x64", True)
 
 
-class LogpdfGaussianProcess(Model):
-    """LogpdfGP Class.
+@dataclass
+class _Fit:
+    """Gaussian process regression, trained on scaled data.
 
     Attributes:
-        approx_type (str): Approximation type (GPMAP-I', 'CGPMAP-II' or 'CFBGP')
+        scaler_x (obj): Scaler of the input samples
+        x_train (np.ndarray): Scaled training input samples
+        y_train (np.ndarray): Scaled training output samples, shifted by the prior mean
+        scaler_y (float): Scaler of the training output samples
+        hyperparameters (np.ndarray): Hyperparameters, or their samples (CFBGP)
+        chol_k_train_train (np.ndarray): Cholesky decomposition of the Gram matrix
+        v_train (np.ndarray): Inverse of the Gram matrix times the training output samples
+        batch_size (int): Batch size for concurrent prediction evaluations
+        jit_func_mean_and_std (obj): Jitted mean and standard deviation at scaled test samples
+    """
+
+    scaler_x: StandardScaler
+    x_train: np.ndarray
+    y_train: np.ndarray
+    scaler_y: float
+    hyperparameters: np.ndarray
+    chol_k_train_train: np.ndarray
+    v_train: np.ndarray
+    batch_size: int
+    jit_func_mean_and_std: Callable
+
+    def mean_and_std(self, samples):
+        """Mean and standard deviation of the unconstrained GP at the samples.
+
+        Args:
+            samples (np.ndarray): Input samples
+
+        Returns:
+            mean (np.ndarray): Means of shape (num_hyperparameter_samples, num_samples), with one
+                               hyperparameter sample except for CFBGP
+            std (np.ndarray): Standard deviations of the same shape
+        """
+        x_test = self.scaler_x.transform(samples.reshape(-1, self.x_train.shape[1]))
+        batches = [
+            self.jit_func_mean_and_std(x_test[start : start + self.batch_size])
+            for start in range(0, x_test.shape[0], self.batch_size)
+        ]
+        mean = np.concatenate([np.atleast_2d(batch[0]) for batch in batches], axis=1)
+        std = np.concatenate([np.atleast_2d(batch[1]) for batch in batches], axis=1)
+        return mean, std
+
+
+class LogpdfGaussianProcess(Model):
+    """Gaussian process surrogate of a log-likelihood.
+
+    The Gaussian process predicts a mean and a standard deviation of the log-likelihood, which are
+    approximated according to the approximation type: the mean (GPMAP-I), the quantile constrained
+    to the upper bound of the log-likelihood (CGPMAP-II), or the constrained quantile of the
+    mixture over the hyperparameter samples (CFBGP).
+
+    Attributes:
+        approx_type (str): Approximation type ('GPMAP-I', 'CGPMAP-II' or 'CFBGP')
         num_hyper (int): Number of hyperparameter samples (if CFBGP)
         num_optimizations (int): Number of hyperparameter optimization restarts
         hmc_burn_in (int): Number of HMC burn-in steps (if CFBGP)
         hmc_steps (int): Number of HMC steps (if CFBGP)
         prior_rate (np.ndarray): Rates of exponential priors for hyperparameters
-                                      [lengthscales, signal_std, noise_var]
+                                 [lengthscales, signal_std, noise_var]
         prior_gp_mean (float): Transformed prior GP mean. Range: [-1, 0]
-        upper_bound (float): Transformed upper bound for Gaussian process. Range: [-1, 0].
-                                  If None provided, it is derived from the number of
-                                  observations.
+        upper_bound (float): Upper bound of the log-likelihood. If None provided, it is derived
+                             from the number of observations.
         quantile (float): Confidence quantile
         jitter (float): Nugget term for numerical stability of Cholesky decomposition
-        x_train (np.ndarray): Training input samples
-        y_train (np.ndarray): Training likelihood output samples
-        scaler_x (float): Scaler for training input samples
-        scaler_y (float): Scaler for training likelihood output samples
-        num_dim (np.ndarray): number of dimensions
-        hyperparameters (np.ndarray): Hyperparameter (samples)
-        chol_k_train_train (np.ndarray): Cholesky decomposition of Gram matrix evaluated at the
-                                         training samples
-        v_train (np.ndarray): Matrix product of inverse of Gram matrix evaluated at training
-                              samples and training output samples
-        jit_func_generate_output (obj): Jitted partial 'generate_output_*' function
-        partial_hyperparameter_log_prob (obj): Jitted partial function of hyperparameter log
-                                               posterior probability
-        batch_size (int): Batch size for concurrent prediction evaluations
+        regression (_Fit): Trained Gaussian process regression
+        jit_func_constrain (obj): Jitted approximation of the log-likelihood from its means and
+                                  standard deviations (CGPMAP-II and CFBGP)
     """
 
     def __init__(
@@ -84,7 +127,7 @@ class LogpdfGaussianProcess(Model):
         """Initialize LogpdfGP.
 
         Args:
-            approx_type (str): Approximation type (GPMAP-I', 'CGPMAP-II' or 'CFBGP')
+            approx_type (str): Approximation type ('GPMAP-I', 'CGPMAP-II' or 'CFBGP')
             num_hyper (int, opt): Number of hyperparameter samples (if CFBGP)
             num_optimizations (int, opt): Number of hyperparameter optimization restarts
             hmc_burn_in (int, opt): Number of HMC burn-in steps (if CFBGP)
@@ -92,9 +135,8 @@ class LogpdfGaussianProcess(Model):
             prior_rate (array-like, opt): Rates of exponential priors for hyperparameters
                                           [lengthscales, signal_std, noise_var]
             prior_gp_mean (float, opt): Transformed prior GP mean. Range: [-1, 0]
-            upper_bound (float, opt): Transformed upper bound for Gaussian process. Range: [-1, 0].
-                                      If None provided, it is derived from the number of
-                                      observations.
+            upper_bound (float, opt): Upper bound of the log-likelihood. If None provided, it is
+                                      derived from the number of observations.
             quantile (float, opt): Confidence quantile
             jitter (float, opt): Nugget term for numerical stability of Cholesky decomposition
         """
@@ -112,125 +154,129 @@ class LogpdfGaussianProcess(Model):
         self.upper_bound = upper_bound
         self.quantile = quantile
         self.jitter = jitter
-        self.x_train = None
-        self.y_train = None
-        self.scaler_x = None
-        self.scaler_y = None
-        self.num_dim = None
-        self.hyperparameters = None
-        self.chol_k_train_train = None
-        self.v_train = None
-        self.jit_func_generate_output = None
-        self.partial_hyperparameter_log_prob = None
-        self.batch_size = int(4e8)
+        self.regression = None
+        self.jit_func_constrain = None
 
         super().__init__()
 
     def initialize(self, x_train, y_train, num_observations):
-        """Initialize Gaussian process model.
+        """Train the Gaussian process.
 
         Args:
             x_train (np.ndarray): Training input samples
-            y_train (np.ndarray): Training likelihood output samples
+            y_train (np.ndarray): Training log-likelihood values
             num_observations (int): Number of observations
         """
         x_train = x_train.reshape(y_train.size, -1)
-        y_train = y_train.reshape(-1, 1)
-
-        self.num_dim = x_train.shape[1]
-        self.scaler_x, self.x_train = init_scaler(x_train)
-        self.scaler_y = np.max(np.abs(y_train))
-        self.y_train = y_train / self.scaler_y - self.prior_gp_mean
         if self.upper_bound is None:
             self.upper_bound = -0.5 * stats.chi2(num_observations).ppf(0.05)
         self.upper_bound = np.array(max(y_train.max(), self.upper_bound))
+        _logger.info("Upper bound: %f", self.upper_bound)
+
+        self.regression = self.fit(x_train, y_train)
+
+        if self.approx_type == "CGPMAP-II":
+            self.jit_func_constrain = jit(
+                partial(constrained_quantile, upper_bound=self.upper_bound, quantile=self.quantile)
+            )
+        elif self.approx_type == "CFBGP":
+            self.jit_func_constrain = jit(
+                partial(
+                    constrained_quantile_of_mixture,
+                    upper_bound=self.upper_bound,
+                    quantile=self.quantile,
+                )
+            )
+
+    def fit(self, x_train, y_train):
+        """Train the Gaussian process regression.
+
+        Args:
+            x_train (np.ndarray): Training input samples of shape (num_samples, num_inputs)
+            y_train (np.ndarray): Training log-likelihood values of shape (num_samples,)
+
+        Returns:
+            _Fit: Trained regression
+        """
+        y_train = y_train.reshape(-1, 1)
+        num_dim = x_train.shape[1]
+        scaler_x, x_scaled = init_scaler(x_train)
+        scaler_y = np.max(np.abs(y_train))
+        y_scaled = y_train / scaler_y - self.prior_gp_mean
         _logger.info(
-            "Upper bound: %f,  y_min: %f, y_max: %f, num_train: %i",
-            self.upper_bound,
-            y_train.min(),
-            y_train.max(),
-            y_train.size,
+            "y_min: %f, y_max: %f, num_train: %i", y_train.min(), y_train.max(), y_train.size
         )
 
-        self.partial_hyperparameter_log_prob = jit(
+        log_prob = jit(
             partial(
                 self.hyperparameter_log_prob,
-                x_train=self.x_train,
-                y_train=self.y_train,
+                x_train=x_scaled,
+                y_train=y_scaled,
                 jitter=self.jitter,
                 log_likelihood_func=self.hyperparameter_log_likelihood,
                 log_prior_func=self.hyperparameter_log_prior,
                 prior_rate=self.prior_rate,
             )
         )
+        eval_mean_and_std = partial(
+            self.evaluate_mean_and_std, prior_gp_mean=self.prior_gp_mean, scaler_y=scaler_y
+        )
         if self.approx_type == "CFBGP":
-            self.batch_size = int(4e8 / (y_train.size * self.num_dim * self.num_hyper))
+            batch_size = int(4e8 / (y_train.size * num_dim * self.num_hyper))
             with jax.default_device(jax.devices("cpu")[0]):
-                hyperparameters = self.sample_hyperparameters()
+                hyperparameter_samples = self.sample_hyperparameters(log_prob, num_dim)
             _logger.info(
                 "Hyperparameters mean: %s, Hyperparameters std: %s",
-                np.mean(hyperparameters, axis=0),
-                np.std(hyperparameters, axis=0),
+                np.mean(hyperparameter_samples, axis=0),
+                np.std(hyperparameter_samples, axis=0),
             )
             index_choice = np.random.choice(
-                np.arange(0, hyperparameters.shape[0]), self.num_hyper, replace=False
+                np.arange(0, hyperparameter_samples.shape[0]), self.num_hyper, replace=False
             )
-            self.hyperparameters = hyperparameters[index_choice]
-
-            self.chol_k_train_train = np.zeros(
-                (self.num_hyper, self.y_train.size, self.y_train.size)
-            )
-            self.v_train = np.zeros((self.num_hyper, self.y_train.size, 1))
-            for i, hyperparameter in enumerate(self.hyperparameters):
-                self.chol_k_train_train[i], self.v_train[i] = self.calc_train_factor(hyperparameter)
+            hyperparameters = hyperparameter_samples[index_choice]
+            chol_k_train_train = np.zeros((self.num_hyper, y_train.size, y_train.size))
+            v_train = np.zeros((self.num_hyper, y_train.size, 1))
+            for i, hyperparameter in enumerate(hyperparameters):
+                chol_k_train_train[i], v_train[i] = self.calc_train_factor(
+                    x_scaled, y_scaled, hyperparameter
+                )
+            eval_mean_and_std = vmap(eval_mean_and_std, in_axes=(None, 0, 0, 0))
         else:
-            self.batch_size = int(4e8 / (y_train.size * self.num_dim))
+            batch_size = int(4e8 / (y_train.size * num_dim))
             with jax.default_device(jax.devices("cpu")[0]):
-                self.hyperparameters = self.optimize_hyperparameters()
-            self.chol_k_train_train, self.v_train = self.calc_train_factor(self.hyperparameters)
+                hyperparameters = self.optimize_hyperparameters(log_prob, num_dim)
+            chol_k_train_train, v_train = self.calc_train_factor(
+                x_scaled, y_scaled, hyperparameters
+            )
 
-        eval_mean_and_std = partial(
-            self.evaluate_mean_and_std,
-            prior_gp_mean=self.prior_gp_mean,
-            scaler_y=self.scaler_y,
+        jit_func_mean_and_std = jit(
+            partial(
+                self.generate_mean_and_std,
+                x_train=x_scaled,
+                hyperparameters=hyperparameters,
+                v_train=v_train,
+                chol_k_train_train=chol_k_train_train,
+                eval_mean_and_std=eval_mean_and_std,
+            )
+        )
+        return _Fit(
+            scaler_x=scaler_x,
+            x_train=x_scaled,
+            y_train=y_scaled,
+            scaler_y=scaler_y,
+            hyperparameters=hyperparameters,
+            chol_k_train_train=chol_k_train_train,
+            v_train=v_train,
+            batch_size=max(batch_size, 1),
+            jit_func_mean_and_std=jit_func_mean_and_std,
         )
 
-        if self.approx_type in ["CFBGP", "CGPMAP-II"]:
-            if self.approx_type == "CFBGP":
-                eval_mean_and_std = vmap(eval_mean_and_std, in_axes=(None, 0, 0, 0))
-                generate_output_func = self.generate_output_cfbgp
-            else:
-                generate_output_func = self.generate_output_cgpmap_2
-
-            self.jit_func_generate_output = jit(
-                partial(
-                    generate_output_func,
-                    x_train=self.x_train,
-                    hyperparameters=self.hyperparameters,
-                    v_train=self.v_train,
-                    chol_k_train_train=self.chol_k_train_train,
-                    upper_bound=self.upper_bound,
-                    eval_mean_and_std=eval_mean_and_std,
-                    quantile=self.quantile,
-                )
-            )
-
-        else:
-            self.jit_func_generate_output = jit(
-                partial(
-                    self.generate_output_gpmap_1,
-                    x_train=self.x_train,
-                    hyperparameters=self.hyperparameters,
-                    v_train=self.v_train,
-                    prior_gp_mean=self.prior_gp_mean,
-                    scaler_y=self.scaler_y,
-                )
-            )
-
-    def calc_train_factor(self, hyperparameters):
+    def calc_train_factor(self, x_train, y_train, hyperparameters):
         """Calculate training factors.
 
         Args:
+            x_train (np.ndarray): Scaled training input samples
+            y_train (np.ndarray): Scaled training output samples
             hyperparameters (np.ndarray): Hyperparameters
 
         Returns:
@@ -239,12 +285,12 @@ class LogpdfGaussianProcess(Model):
             v_train (np.ndarray): Matrix product of inverse of Gram matrix evaluated at training
                                   samples and training output samples
         """
-        k_train_train = rbf(self.x_train, self.x_train, hyperparameters[:-1])
+        k_train_train = rbf(x_train, x_train, hyperparameters[:-1])
         k_train_train += jnp.eye(k_train_train.shape[0]) * hyperparameters[-1]
         k_train_train = k_train_train + jnp.eye(k_train_train.shape[0]) * self.jitter
         chol_k_train_train = safe_cholesky(k_train_train, hyperparameters[-1])
         v_train = jnp.linalg.solve(
-            chol_k_train_train.T, jnp.linalg.solve(chol_k_train_train, self.y_train)
+            chol_k_train_train.T, jnp.linalg.solve(chol_k_train_train, y_train)
         )
         return chol_k_train_train, v_train
 
@@ -257,18 +303,16 @@ class LogpdfGaussianProcess(Model):
         Returns:
             log_likelihood (np.ndarray): Approximation of log-likelihood values at input samples
         """
-        x_test = self.scaler_x.transform(samples.reshape(-1, self.num_dim))
-        log_likelihood = np.zeros(x_test.shape[0])
-        lower_index = 0
-        upper_index = min(self.batch_size, x_test.shape[0])
-        while lower_index < x_test.shape[0]:
-            x_batch = x_test[lower_index:upper_index]
-            # pylint: disable-next=not-callable
-            log_likelihood[lower_index:upper_index] = self.jit_func_generate_output(x_batch)
-            lower_index = upper_index
-            upper_index = min(upper_index + self.batch_size, x_test.shape[0])
-        log_likelihood = np.array(log_likelihood)
-        return {"result": log_likelihood}
+        mean, std = self.regression.mean_and_std(samples)
+        if self.approx_type == "GPMAP-I":
+            log_likelihood = mean[0]
+        elif self.approx_type == "CGPMAP-II":
+            log_likelihood = self.jit_func_constrain(
+                mean[0], std[0]
+            )  # pylint: disable=not-callable
+        else:
+            log_likelihood = self.jit_func_constrain(mean, std)  # pylint: disable=not-callable
+        return {"result": np.array(log_likelihood)}
 
     def grad(self, samples, upstream_gradient):
         """Evaluate gradient of model w.r.t.
@@ -277,18 +321,22 @@ class LogpdfGaussianProcess(Model):
         """
         raise NotImplementedError
 
-    def optimize_hyperparameters(self):
+    def optimize_hyperparameters(self, log_prob, num_dim):
         """Optimize hyperparameters.
+
+        Args:
+            log_prob (obj): Log posterior probability of the transformed hyperparameters
+            num_dim (int): Number of input dimensions
 
         Returns:
             hyperparameters (np.ndarray): Optimized hyperparameters
         """
 
         def loss(x):
-            return -self.partial_hyperparameter_log_prob(x)  # pylint: disable=not-callable
+            return -log_prob(x)
 
         initial_samples = np.random.exponential(
-            scale=1.0e0, size=(self.num_optimizations, self.num_dim + 2)
+            scale=1.0e0, size=(self.num_optimizations, num_dim + 2)
         )
         initial_samples[:, :-2] = initial_samples[:, :-2] / self.prior_rate[0]
         initial_samples[:, -2] = initial_samples[:, -2] / self.prior_rate[1]
@@ -297,7 +345,7 @@ class LogpdfGaussianProcess(Model):
         loss(initial_samples_unconstrained[0])
         jax.grad(loss)(initial_samples_unconstrained[0])
         start = time.time()
-        positions = np.zeros((self.num_optimizations, self.num_dim + 2))
+        positions = np.zeros((self.num_optimizations, num_dim + 2))
         objectives = np.zeros(self.num_optimizations)
         for i in range(self.num_optimizations):
             result = jax_minimize_wrapper.minimize(
@@ -316,16 +364,20 @@ class LogpdfGaussianProcess(Model):
         _logger.info("Optimized hyperparameters: %s", hyperparameters)
         return hyperparameters
 
-    def sample_hyperparameters(self):
+    def sample_hyperparameters(self, log_prob, num_dim):
         """Draw samples from hyperparameter posterior.
+
+        Args:
+            log_prob (obj): Log posterior probability of the transformed hyperparameters
+            num_dim (int): Number of input dimensions
 
         Returns:
             hyperparameters (np.ndarray): Samples of hyperparameter posterior
         """
-        initial_hyperparameters = self.optimize_hyperparameters()
+        initial_hyperparameters = self.optimize_hyperparameters(log_prob, num_dim)
 
         nuts = tfp.mcmc.NoUTurnSampler(
-            target_log_prob_fn=self.partial_hyperparameter_log_prob,
+            target_log_prob_fn=log_prob,
             max_tree_depth=10,
             step_size=0.01,
         )
@@ -395,17 +447,10 @@ class LogpdfGaussianProcess(Model):
         return mean, std
 
     @staticmethod
-    def generate_output_cgpmap_2(
-        x_test,
-        x_train,
-        hyperparameters,
-        v_train,
-        chol_k_train_train,
-        eval_mean_and_std,
-        upper_bound,
-        quantile,
+    def generate_mean_and_std(
+        x_test, x_train, hyperparameters, v_train, chol_k_train_train, eval_mean_and_std
     ):
-        """Approximation of log-likelihood using CGPMAP-II approach.
+        """Unconstrained GP mean and standard deviation at the test samples.
 
         Args:
             x_test (np.ndarray): Input test samples
@@ -416,95 +461,13 @@ class LogpdfGaussianProcess(Model):
             chol_k_train_train (np.ndarray): Cholesky decomposition of Gram matrix evaluated at the
                                              training samples
             eval_mean_and_std (obj): eval_mean_and_std function
-            upper_bound (float): Transformed upper bound for Gaussian process
-            quantile (float): Confidence quantile
 
         Returns:
-            log_likelihood (np.ndarray): Approximation of log-likelihood values at x_test
+            mean (np.ndarray): Mean at x_test
+            std (np.ndarray): Standard deviation at x_test
         """
         dists_test_train = distances(x_test, x_train)
-        mean, std = eval_mean_and_std(
-            dists_test_train, hyperparameters, v_train, chol_k_train_train
-        )
-
-        erfc_arg = (mean - upper_bound) / (jnp.sqrt(2) * std)
-        erfc_term = jsp.special.erfc(erfc_arg)
-        log_likelihood = jnp.where(
-            erfc_arg < 5, jsp.special.erfinv(quantile * erfc_term - 1), -erfc_arg
-        )
-        log_likelihood = log_likelihood * jnp.sqrt(2) * std + mean
-        log_likelihood = jnp.clip(log_likelihood, min=None, max=upper_bound)
-        return log_likelihood
-
-    @staticmethod
-    def generate_output_cfbgp(
-        x_test,
-        x_train,
-        hyperparameters,
-        v_train,
-        chol_k_train_train,
-        eval_mean_and_std,
-        upper_bound,
-        quantile,
-    ):
-        """Approximation of log-likelihood using CGPMAP-II approach.
-
-        Args:
-            x_test (np.ndarray): Input test samples
-            x_train (np.ndarray): Training input samples
-            hyperparameters (np.ndarray): Hyperparameters
-            v_train (np.ndarray): Matrix product of inverse of Gram matrix evaluated at training
-                                  samples and training output samples
-            chol_k_train_train (np.ndarray): Cholesky decomposition of Gram matrix evaluated at the
-                                             training samples
-            eval_mean_and_std (obj): eval_mean_and_std function
-            upper_bound (float): Transformed upper bound for Gaussian process
-            quantile (float): Confidence quantile
-
-        Returns:
-            log_likelihood (np.ndarray): Approximation of log-likelihood values at x_test
-        """
-        dists_test_train = distances(x_test, x_train)
-        mean, std = eval_mean_and_std(
-            dists_test_train, hyperparameters, v_train, chol_k_train_train
-        )
-        mean = mean.reshape(-1, x_test.shape[0])
-        std = std.reshape(-1, x_test.shape[0])
-
-        def objective(log_like, m, s, denominator):
-            numerators = jsp.special.erfc((m - log_like) / (jnp.sqrt(2) * s))
-            return 1 / m.size * jnp.sum(numerators / denominator) - quantile
-
-        def eval_log_like(m, s):
-            denominator = jsp.special.erfc((m - upper_bound) / (jnp.sqrt(2) * s))
-            objective_func = partial(objective, m=m, s=s, denominator=denominator)
-            solution = tfp.math.find_root_chandrupatla(
-                objective_func, -1e12, upper_bound, position_tolerance=1e-4, max_iterations=1e4
-            )
-            return solution.estimated_root
-
-        log_likelihood = jax.vmap(eval_log_like, in_axes=(1, 1))(mean, std)
-        return log_likelihood
-
-    @staticmethod
-    def generate_output_gpmap_1(x_test, x_train, hyperparameters, v_train, prior_gp_mean, scaler_y):
-        """Approximation of log-likelihood using CGPMAP-II approach.
-
-        Args:
-            x_test (np.ndarray): Input test samples
-            x_train (np.ndarray): Training input samples
-            hyperparameters (np.ndarray): Hyperparameters
-            v_train (np.ndarray): Matrix product of inverse of Gram matrix evaluated at training
-                                  samples and training output samples
-            prior_gp_mean (float, opt): Transformed prior GP mean
-            scaler_y (float): Scaler for training likelihood output samples
-
-        Returns:
-            log_likelihood (np.ndarray): Approximation of log-likelihood values at x_test
-        """
-        k_test_train = rbf(x_test, x_train, hyperparameters[:-1])
-        log_likelihood = (jnp.dot(k_test_train, v_train).reshape(-1) + prior_gp_mean) * scaler_y
-        return log_likelihood
+        return eval_mean_and_std(dists_test_train, hyperparameters, v_train, chol_k_train_train)
 
     @staticmethod
     def hyperparameter_log_likelihood(hyperparameters, x_train, y_train, jitter):
@@ -577,6 +540,55 @@ class LogpdfGaussianProcess(Model):
         log_prior = log_prior_func(hyperparameters, prior_rate)
         forward_log_det = jnp.sum(transformed_hyperparameters)
         return log_likelihood + log_prior + forward_log_det
+
+
+def constrained_quantile(mean, std, upper_bound, quantile):
+    """Quantile of the GP prediction, constrained to the upper bound.
+
+    Args:
+        mean (np.ndarray): Mean of the unconstrained GP
+        std (np.ndarray): Standard deviation of the unconstrained GP
+        upper_bound (float): Upper bound of the log-likelihood
+        quantile (float): Confidence quantile
+
+    Returns:
+        log_likelihood (np.ndarray): Approximation of the log-likelihood
+    """
+    erfc_arg = (mean - upper_bound) / (jnp.sqrt(2) * std)
+    erfc_term = jsp.special.erfc(erfc_arg)
+    log_likelihood = jnp.where(
+        erfc_arg < 5, jsp.special.erfinv(quantile * erfc_term - 1), -erfc_arg
+    )
+    log_likelihood = log_likelihood * jnp.sqrt(2) * std + mean
+    return jnp.clip(log_likelihood, min=None, max=upper_bound)
+
+
+def constrained_quantile_of_mixture(mean, std, upper_bound, quantile):
+    """Constrained quantile of a mixture of GP predictions (CFBGP).
+
+    Args:
+        mean (np.ndarray): Means of the components, of shape (num_components, num_samples)
+        std (np.ndarray): Standard deviations of the components, of the same shape
+        upper_bound (float): Upper bound of the log-likelihood
+        quantile (float): Confidence quantile
+
+    Returns:
+        log_likelihood (np.ndarray): Approximation of the log-likelihood
+    """
+
+    def objective(log_like, m, s, denominator):
+        numerators = jsp.special.erfc((m - log_like) / (jnp.sqrt(2) * s))
+        return 1 / m.size * jnp.sum(numerators / denominator) - quantile
+
+    def eval_log_like(m, s):
+        denominator = jsp.special.erfc((m - upper_bound) / (jnp.sqrt(2) * s))
+        objective_func = partial(objective, m=m, s=s, denominator=denominator)
+        solution = tfp.math.find_root_chandrupatla(
+            objective_func, -1e12, upper_bound, position_tolerance=1e-4, max_iterations=1e4
+        )
+        return solution.estimated_root
+
+    return jax.vmap(eval_log_like, in_axes=(1, 1))(mean, std)
 
 
 def distances(x1, x2):
