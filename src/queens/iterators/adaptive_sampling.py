@@ -67,6 +67,9 @@ class AdaptiveSampling(Iterator):
     Attributes:
         likelihood_model (Model): Likelihood model providing the interface above
         solving_iterator (SequentialMonteCarloChopin): Iterator to solve inverse problem
+        insert_max_likelihood_sample (bool): Whether the training sample of highest
+                                             log-likelihood is inserted into the particles after
+                                             each resampling of the SMC
         num_new_samples (int): Number of new training samples in each adaptive step
         num_steps (int): Number of adaptive sampling steps
         seed (int, opt): Seed for random number generation
@@ -100,6 +103,7 @@ class AdaptiveSampling(Iterator):
         solving_iterator: SequentialMonteCarloChopin,
         num_new_samples,
         num_steps,
+        insert_max_likelihood_sample=True,
         seed=41,
         restart_file=None,
         cs_div_criterion=0.01,
@@ -119,6 +123,10 @@ class AdaptiveSampling(Iterator):
             solving_iterator: Iterator to solve inverse problem.
             num_new_samples (int): Number of new training samples in each adaptive step.
             num_steps (int): Number of adaptive sampling steps.
+            insert_max_likelihood_sample (bool, opt): Whether to insert the training sample of
+                highest log-likelihood into the particles after each resampling of the SMC if it is
+                absent. The inserted sample is not drawn from the tempered posterior, so turn this
+                off if it biases the particles.
             seed (int, opt): Seed for random number generation.
             restart_file (str, opt): Result file path for restarts.
             cs_div_criterion (float, opt): Cauchy-Schwarz divergence stopping criterion threshold,
@@ -149,6 +157,7 @@ class AdaptiveSampling(Iterator):
         self.visualization = visualization
         self.posterior_change_ess_criterion = posterior_change_ess_criterion
         self.prediction_ess_criterion = prediction_ess_criterion
+        self.insert_max_likelihood_sample = insert_max_likelihood_sample
         self.prediction_error = None
         self.posterior_change_ess = None
         self.prediction_ess = None
@@ -176,11 +185,12 @@ class AdaptiveSampling(Iterator):
             self.solving_iterator.pre_run()  # We don't want that the random seed is set here.
             np.random.set_state(random_state)
 
-            # After each SMC resampling, insert the evaluated training point of
-            # highest log likelihood if it is absent from the particles. The log likelihood is
-            # NaN where not all experiments were simulated.
-            max_likelihood_sample = self.x_train[np.nanargmax(self.y_train[:, 0])]
-            self.solving_iterator.insert_sample_after_resampling(max_likelihood_sample)
+            if self.insert_max_likelihood_sample:
+                # After each SMC resampling, insert the evaluated training point of
+                # highest log likelihood if it is absent from the particles. The log likelihood is
+                # NaN where not all experiments were simulated.
+                max_likelihood_sample = self.x_train[np.nanargmax(self.y_train[:, 0])]
+                self.solving_iterator.insert_sample_after_resampling(max_likelihood_sample)
 
             self.solving_iterator.core_run()
 

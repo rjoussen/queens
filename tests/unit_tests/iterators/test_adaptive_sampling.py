@@ -142,6 +142,35 @@ def test_adaptive_sampling_inserts_max_likelihood_sample(global_settings, parame
     assert (final_particles == max_likelihood_sample).all(axis=1).any()
 
 
+@pytest.mark.parametrize("insert", [True, False])
+def test_core_run_inserts_max_likelihood_sample_if_enabled(adaptive_sampling_iterator, insert):
+    """Test that the max-likelihood sample is inserted only if enabled."""
+    iterator = adaptive_sampling_iterator
+    iterator.num_steps = 1
+    iterator.insert_max_likelihood_sample = insert
+    iterator.x_train = np.array([[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]])
+    iterator.y_train = np.array([[-2.0], [np.nan], [-1.0]])
+    iterator.add_training_samples = Mock()
+    iterator.solving_iterator = Mock(spec=SequentialMonteCarloChopin)
+    iterator.solving_iterator.get_particles_and_weights.return_value = (
+        np.array([[0.1, 0.2], [0.3, 0.4]]),
+        np.array([0.5, 0.5]),
+        np.array([0.0, 0.0]),
+    )
+    iterator.choose_new_samples = Mock(return_value=np.array([[0.3, 0.4]]))
+    iterator.write_results = Mock(return_value=(1.0, {"prediction_error": [None]}))
+
+    iterator.core_run()
+
+    insert_sample = iterator.solving_iterator.insert_sample_after_resampling
+    if insert:
+        insert_sample.assert_called_once()
+        np.testing.assert_array_equal(insert_sample.call_args.args[0], [0.5, 0.6])
+    else:
+        insert_sample.assert_not_called()
+    iterator.solving_iterator.core_run.assert_called_once()
+
+
 def test_filter_failed_evaluations_some_failures(adaptive_sampling_iterator):
     """Test _filter_failed_evaluations when some evaluations fail."""
     # Set up test data with some NaN values (row 1 has NaN)
