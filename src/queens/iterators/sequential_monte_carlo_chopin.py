@@ -217,6 +217,31 @@ class SequentialMonteCarloChopin(Iterator):
 
         return particles_smc, weights, log_posterior
 
+    def get_log_evidence_and_mean_log_likelihood(self):
+        r"""Log evidence and posterior mean of the log-likelihood of the last run.
+
+        The evidence :math:`Z = \int L(\theta) p(\theta) d\theta` refers to the log-likelihood that
+        the SMC evaluates (``model``, e.g., a surrogate) and to the prior of ``parameters``; it is
+        estimated from the incremental weights of the tempering. Together with the posterior mean
+        of the log-likelihood, it gives the information gain of the posterior over the prior,
+        :math:`KL(\pi \| p) = E_\pi[\log L] - \log Z`, which does not change if the
+        log-likelihood is shifted by a constant. A sample inserted by
+        :meth:`insert_sample_after_resampling` is not drawn by the resampling and biases the
+        estimate of the evidence.
+
+        Returns:
+            log_evidence (float): Estimate of log Z, NaN if the tempering did not reach the
+                posterior, e.g., because ``max_feval`` was reached
+            mean_log_likelihood (float): Posterior mean of the log-likelihood of the particles, NaN
+                if the tempering did not reach the posterior
+        """
+        if self.smc_obj.X.shared["exponents"][-1] < 1.0:
+            return np.nan, np.nan
+        weights = self.smc_obj.W
+        positive = weights > 0  # particles of zero weight may have a log-likelihood of -inf
+        mean_log_likelihood = np.sum(weights[positive] * self.smc_obj.X.llik[positive])
+        return float(self.smc_obj.logLt), float(mean_log_likelihood)
+
     def pre_run(self):
         """Draw initial sample."""
         _logger.info("Initialize run.")

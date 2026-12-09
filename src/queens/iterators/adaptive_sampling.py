@@ -64,6 +64,12 @@ class AdaptiveSampling(Iterator):
     The adaptive sampling stops once both meet their criterion in two consecutive steps, or once
     the Cauchy-Schwarz divergence between consecutive posteriors falls below ``cs_div_criterion``.
 
+    For the information gain of the posterior over the prior, ``mean_log_likelihood -
+    log_evidence``, every step also stores the log evidence of its SMC and the posterior mean of the
+    log-likelihood of its particles. Both refer to the surrogate of this step and to the prior of
+    ``parameters``; with ``insert_max_likelihood_sample``, the evidence is biased (see
+    :meth:`SequentialMonteCarloChopin.get_log_evidence_and_mean_log_likelihood`).
+
     Attributes:
         likelihood_model (Model): Likelihood model providing the interface above
         solving_iterator (SequentialMonteCarloChopin): Iterator to solve inverse problem
@@ -85,6 +91,8 @@ class AdaptiveSampling(Iterator):
         prediction_ess (float): See above; None if the surrogate was not trained before
         particles (np.ndarray): Particles of the last posterior, None before the first one
         weights (np.ndarray): Weights of these particles
+        log_evidence (float): Log evidence of the last posterior, see above
+        mean_log_likelihood (float): Posterior mean of the log-likelihood of these particles
         x_train (np.ndarray): Training input samples
         x_train_new (np.ndarray): Newly drawn training samples
         y_train (np.ndarray): Training log-likelihood values (shifted), NaN for samples whose
@@ -163,6 +171,8 @@ class AdaptiveSampling(Iterator):
         self.prediction_ess = None
         self.particles = None
         self.weights = None
+        self.log_evidence = None
+        self.mean_log_likelihood = None
 
     def pre_run(self):
         """Pre run."""
@@ -196,6 +206,13 @@ class AdaptiveSampling(Iterator):
 
             particles, weights, log_posterior = self.solving_iterator.get_particles_and_weights()
             self.particles, self.weights = particles, weights
+            self.log_evidence, self.mean_log_likelihood = (
+                self.solving_iterator.get_log_evidence_and_mean_log_likelihood()
+            )
+            _logger.info(
+                "Information gain over the prior: %.3f",
+                self.mean_log_likelihood - self.log_evidence,
+            )
             self.x_train_new = self.choose_new_samples(particles, weights)
 
             cs_div, results = self.write_results(particles, weights, log_posterior, i)
@@ -427,6 +444,8 @@ class AdaptiveSampling(Iterator):
                 "prediction_error": [],
                 "posterior_change_ess": [],
                 "prediction_ess": [],
+                "log_evidence": [],
+                "mean_log_likelihood": [],
             }
             cs_div = np.nan
         else:
@@ -452,7 +471,13 @@ class AdaptiveSampling(Iterator):
         results["cs_div"].append(cs_div)
         # results of runs before these diagnostics were stored have none
         num_steps_before = len(results["cs_div"]) - 1
-        for key in ["prediction_error", "posterior_change_ess", "prediction_ess"]:
+        for key in [
+            "prediction_error",
+            "posterior_change_ess",
+            "prediction_ess",
+            "log_evidence",
+            "mean_log_likelihood",
+        ]:
             results.setdefault(key, [None] * num_steps_before)
             results[key].append(getattr(self, key))
 

@@ -142,6 +142,18 @@ def test_adaptive_sampling_inserts_max_likelihood_sample(global_settings, parame
     assert (final_particles == max_likelihood_sample).all(axis=1).any()
 
 
+def mocked_solving_iterator():
+    """SMC iterator with two particles and their evidence."""
+    solving_iterator = Mock(spec=SequentialMonteCarloChopin)
+    solving_iterator.get_particles_and_weights.return_value = (
+        np.array([[0.1, 0.2], [0.3, 0.4]]),
+        np.array([0.5, 0.5]),
+        np.array([0.0, 0.0]),
+    )
+    solving_iterator.get_log_evidence_and_mean_log_likelihood.return_value = (-3.0, -1.0)
+    return solving_iterator
+
+
 @pytest.mark.parametrize("insert", [True, False])
 def test_core_run_inserts_max_likelihood_sample_if_enabled(adaptive_sampling_iterator, insert):
     """Test that the max-likelihood sample is inserted only if enabled."""
@@ -151,17 +163,13 @@ def test_core_run_inserts_max_likelihood_sample_if_enabled(adaptive_sampling_ite
     iterator.x_train = np.array([[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]])
     iterator.y_train = np.array([[-2.0], [np.nan], [-1.0]])
     iterator.add_training_samples = Mock()
-    iterator.solving_iterator = Mock(spec=SequentialMonteCarloChopin)
-    iterator.solving_iterator.get_particles_and_weights.return_value = (
-        np.array([[0.1, 0.2], [0.3, 0.4]]),
-        np.array([0.5, 0.5]),
-        np.array([0.0, 0.0]),
-    )
+    iterator.solving_iterator = mocked_solving_iterator()
     iterator.choose_new_samples = Mock(return_value=np.array([[0.3, 0.4]]))
     iterator.write_results = Mock(return_value=(1.0, {"prediction_error": [None]}))
 
     iterator.core_run()
 
+    assert (iterator.log_evidence, iterator.mean_log_likelihood) == (-3.0, -1.0)
     insert_sample = iterator.solving_iterator.insert_sample_after_resampling
     if insert:
         insert_sample.assert_called_once()
@@ -257,12 +265,7 @@ def test_core_run_plots_latest_iteration_after_restart(adaptive_sampling_iterato
     adaptive_sampling_iterator.num_steps = 1
     adaptive_sampling_iterator.eval_log_likelihood = Mock(return_value=np.array([0.0, 0.0]))
     adaptive_sampling_iterator.model.initialize = Mock()
-    adaptive_sampling_iterator.solving_iterator = Mock(spec=SequentialMonteCarloChopin)
-    adaptive_sampling_iterator.solving_iterator.get_particles_and_weights.return_value = (
-        np.array([[0.1, 0.2], [0.3, 0.4]]),
-        np.array([0.5, 0.5]),
-        np.array([0.0, 0.0]),
-    )
+    adaptive_sampling_iterator.solving_iterator = mocked_solving_iterator()
     adaptive_sampling_iterator.choose_new_samples = Mock(return_value=np.array([[0.3, 0.4]]))
     # Restart after two iterations: write_results appends the first step of this run to them.
     num_previous_iterations = 2
@@ -439,12 +442,7 @@ def mock_steps(iterator, cs_div, results):
     iterator.x_train = np.array([[0.1, 0.2]])
     iterator.y_train = np.array([[-1.0]])
     iterator.add_training_samples = Mock()
-    iterator.solving_iterator = Mock(spec=SequentialMonteCarloChopin)
-    iterator.solving_iterator.get_particles_and_weights.return_value = (
-        np.array([[0.1, 0.2], [0.3, 0.4]]),
-        np.array([0.5, 0.5]),
-        np.array([0.0, 0.0]),
-    )
+    iterator.solving_iterator = mocked_solving_iterator()
     iterator.choose_new_samples = Mock(return_value=np.array([[0.3, 0.4]]))
     iterator.write_results = Mock(return_value=(cs_div, results))
 
