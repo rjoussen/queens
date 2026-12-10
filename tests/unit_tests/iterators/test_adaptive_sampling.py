@@ -20,7 +20,12 @@ import numpy as np
 import pytest
 
 from queens.distributions.normal import Normal
-from queens.iterators.adaptive_sampling import AdaptiveSampling, normalized_ess
+from queens.iterators.adaptive_sampling import (
+    AdaptiveSampling,
+    normalized_ess,
+    posterior_change_and_noise,
+    systematic_resampling,
+)
 from queens.iterators.sequential_monte_carlo_chopin import SequentialMonteCarloChopin
 from queens.models.likelihoods.gaussian import Gaussian
 from queens.models.likelihoods.scaled_discrepancy import ScaledDiscrepancy
@@ -354,87 +359,130 @@ def test_normalized_ess():
     assert normalized_ess(np.array([0.0, -np.inf, -np.inf, -np.inf])) == pytest.approx(0.25)
 
 
-def test_conditional_ess():
-    """Test the normalized ESS of particles that already carry weights."""
-    previous_weights = np.array([0.5, 0.3, 0.2, 0.0])
-    # Incremental weights that even out the previous weights still lower the ESS.
-    evening_out = -np.log([0.5, 0.3, 0.2, 1.0])
-    assert normalized_ess(evening_out, previous_weights) == pytest.approx(9 / (2 + 10 / 3 + 5))
-    # Constant incremental weights where the previous weights are positive leave it at 1.
-    assert normalized_ess(np.array([1.0, 1.0, 1.0, 50.0]), previous_weights) == pytest.approx(1.0)
-    # A shift of a standard normal by delta gives exp(-delta^2).
-    x = np.linspace(-10.0, 10.0, 2001)
-    delta = 0.5
-    assert normalized_ess(delta * x, np.exp(-0.5 * x**2)) == pytest.approx(np.exp(-(delta**2)))
+def test_systematic_resampling():
+    """Test that the deterministic resampling follows the weights."""
+    particles = np.array([[0.0], [1.0], [2.0]])
+    resampled = systematic_resampling(particles, np.array([0.5, 0.0, 0.5]), 4)
+    np.testing.assert_array_equal(resampled, [[0.0], [0.0], [2.0], [2.0]])
 
 
-def test_posterior_change_ess(adaptive_sampling_iterator):
-    """Test the posterior change by the update of the surrogate."""
-    iterator = adaptive_sampling_iterator
-    iterator.particles = np.array([[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]])
-    iterator.weights = np.array([0.5, 0.3, 0.2])
-    iterator.x_train_new = np.array([[0.7, 0.8]])
-    iterator.model.is_trained = True
-    iterator.model.contribution_mean_and_std.return_value = (np.zeros((1, 1)), np.ones((1, 1)))
-    before, after = np.array([-1.0, -2.0, -3.0]), np.array([-1.0, -1.0, -1.0])
-    iterator.model.evaluate.side_effect = [{"result": before}, {"result": after}]
-    likelihood_model = Mock()
-    likelihood_model.failed_samples.side_effect = lambda outputs: np.isnan(outputs).any(axis=1)
-    likelihood_model.evaluate_experiments.return_value = np.ones((1, 3))
-    likelihood_model.update_from_training_data.side_effect = lambda x, outputs, surrogate: outputs
-    likelihood_model.shifted_log_likelihood_contributions.return_value = np.array([[-1.0]])
-    likelihood_model.shifted_log_likelihood_upper_bound.return_value = 0.0
-    iterator.likelihood_model = likelihood_model
-
-    iterator.add_training_samples()
-
-    # The particles are evaluated before and after the training.
-    assert iterator.model.evaluate.call_count == 2
-    iterator.model.initialize.assert_called_once()
-    assert iterator.posterior_change_ess == pytest.approx(
-        normalized_ess(after - before, iterator.weights)
-    )
-    assert iterator.posterior_change_ess < 1.0
+def gaussian_runs(rng, num_runs, mean=0.0, correlation=0.0, num_samples=2000):
+    """Equally weighted particle sets of runs on a 2D Gaussian."""
+    covariance = [[1.0, correlation], [correlation, 1.0]]
+    return [
+        (rng.multivariate_normal([mean, 0.0], covariance, num_samples), np.ones(num_samples))
+        for _ in range(num_runs)
+    ]
 
 
-def test_no_posterior_change_without_trained_surrogate(adaptive_sampling_iterator):
-    """Test that the first step has no posterior change."""
-    iterator = adaptive_sampling_iterator
-    iterator.particles = np.array([[0.1, 0.2]])
-    iterator.weights = np.array([1.0])
-    likelihood_model = Mock()
-    likelihood_model.failed_samples.side_effect = lambda outputs: np.isnan(outputs).any(axis=1)
-    likelihood_model.evaluate_experiments.return_value = np.ones((2, 3))
-    likelihood_model.update_from_training_data.side_effect = lambda x, outputs, surrogate: outputs
-    likelihood_model.shifted_log_likelihood_contributions.return_value = np.array([[-1.0], [-2.0]])
-    likelihood_model.shifted_log_likelihood_upper_bound.return_value = 0.0
-    iterator.likelihood_model = likelihood_model
+def test_posterior_change_and_noise():
+    """Test the energy distances across and within steps."""
+    rng = np.random.default_rng(1)
+    before = gaussian_runs(rng, 2)
 
-    iterator.add_training_samples()
+    change, noise = posterior_change_and_noise(before, gaussian_runs(rng, 2), num_samples=2000)
+    assert change <= noise
 
-    assert iterator.posterior_change_ess is None
-    iterator.model.evaluate.assert_not_called()
+    # The distances do not depend on the units of the parameters.
+    def scaled(runs):
+        return [(samples * np.array([1.0e3, 1.0e-2]), weights) for samples, weights in runs]
+
+    after = gaussian_runs(rng, 2, mean=0.3)
+    assert posterior_change_and_noise(
+        scaled(before), scaled(after), num_samples=2000
+    ) == pytest.approx(posterior_change_and_noise(before, after, num_samples=2000))
+
+    # A shift and a change of the correlation, which leaves the marginals unchanged, are seen.
+    for after in (gaussian_runs(rng, 2, mean=0.3), gaussian_runs(rng, 2, correlation=0.5)):
+        change, noise = posterior_change_and_noise(before, after, num_samples=2000)
+        assert change > 2 * noise
 
 
-def test_ess_converged(adaptive_sampling_iterator):
+def test_converged(adaptive_sampling_iterator):
     """Test that the given criteria must be met in two consecutive steps."""
     iterator = adaptive_sampling_iterator
 
-    def converged(posterior_change_ess, prediction_ess):
-        results = {"posterior_change_ess": posterior_change_ess, "prediction_ess": prediction_ess}
-        return iterator.ess_converged(results)
+    def converged(prediction_ess, change, noise):
+        return iterator.converged(
+            {
+                "prediction_ess": prediction_ess,
+                "energy_distance_change": change,
+                "energy_distance_noise": noise,
+            }
+        )
 
-    assert not converged([0.9, 0.9], [0.9, 0.9])  # no criterion given
+    assert not converged([0.9, 0.9], [0.1, 0.1], [0.2, 0.2])  # no criterion given
 
-    iterator.posterior_change_ess_criterion = 0.8
-    assert converged([0.5, 0.9, 0.9], [None, 0.9, 0.1])
-    assert not converged([0.9], [0.9])
-    assert not converged([None, 0.9], [None, 0.9])
-    assert not converged([0.9, 0.7], [0.9, 0.9])
+    iterator.stop_by_energy_distance = True
+    assert converged([None, 0.1, 0.1], [0.5, 0.1, 0.2], [0.2, 0.2, 0.2])
+    assert not converged([0.9], [0.1], [0.2])
+    assert not converged([None, 0.9], [None, 0.1], [None, 0.2])
+    assert not converged([0.9, 0.9], [0.1, 0.3], [0.2, 0.2])
 
     iterator.prediction_ess_criterion = 0.5
-    assert converged([0.9, 0.9], [0.6, 1.0])
-    assert not converged([0.9, 0.9], [0.6, 0.4])
+    assert converged([0.6, 1.0], [0.1, 0.1], [0.2, 0.2])
+    assert not converged([0.6, 0.4], [0.1, 0.1], [0.2, 0.2])
+
+
+def test_energy_distance_needs_two_runs(global_settings, default_parameters_uniform_2d):
+    """Test that stopping by the energy distance needs two SMC runs."""
+    with pytest.raises(ValueError, match="two SMC runs"):
+        AdaptiveSampling(
+            model=Mock(),
+            parameters=default_parameters_uniform_2d,
+            global_settings=global_settings,
+            likelihood_model=Mock(),
+            initial_train_samples=np.zeros((1, 2)),
+            solving_iterator=Mock(spec=SequentialMonteCarloChopin),
+            num_new_samples=1,
+            num_steps=1,
+            stop_by_energy_distance=True,
+        )
+
+
+def test_core_run_pools_smc_runs(adaptive_sampling_iterator):
+    """Test that the SMC runs are pooled with equal weights."""
+    iterator = adaptive_sampling_iterator
+    iterator.num_smc_runs = 2
+    iterator.insert_max_likelihood_sample = False
+    iterator.add_training_samples = Mock()
+    iterator.solving_iterator = mocked_solving_iterator()
+    iterator.solving_iterator.get_particles_and_weights.side_effect = [
+        (np.array([[0.1, 0.2], [0.3, 0.4]]), np.array([0.25, 0.75]), np.array([0.0, 1.0])),
+        (np.array([[0.5, 0.6]]), np.array([1.0]), np.array([2.0])),
+    ]
+    iterator.solving_iterator.get_log_evidence_and_mean_log_likelihood.side_effect = [
+        (-3.0, -1.0),
+        (-5.0, -2.0),
+    ]
+    iterator.choose_new_samples = Mock(return_value=np.array([[0.3, 0.4]]))
+    iterator.write_results = Mock(return_value=(1.0, {}))
+
+    iterator.core_run()
+
+    particles, weights, log_posterior, _ = iterator.write_results.call_args.args
+    np.testing.assert_array_equal(particles, [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]])
+    np.testing.assert_allclose(weights, [0.125, 0.375, 0.5])
+    np.testing.assert_array_equal(log_posterior, [0.0, 1.0, 2.0])
+    np.testing.assert_array_equal(iterator.smc_run, [0, 0, 1])
+    assert iterator.log_evidence == pytest.approx(np.log((np.exp(-3.0) + np.exp(-5.0)) / 2))
+    assert iterator.mean_log_likelihood == pytest.approx(-1.5)
+
+
+def test_energy_distances_in_results(adaptive_sampling_iterator, global_settings):
+    """Test that the energy distances are stored from the second step on."""
+    iterator = adaptive_sampling_iterator
+    iterator.num_steps = 2
+    iterator.num_smc_runs = 2
+    iterator.cs_div_criterion = None
+
+    iterator.run()
+
+    results = load_result(global_settings.result_file(".pickle"))
+    assert set(results["smc_run"][-1]) == {0, 1}
+    assert results["energy_distance_change"][0] is None
+    assert results["energy_distance_change"][1] > 0
+    assert results["energy_distance_noise"][1] > 0
 
 
 def mock_steps(iterator, cs_div, results):
@@ -447,19 +495,17 @@ def mock_steps(iterator, cs_div, results):
     iterator.write_results = Mock(return_value=(cs_div, results))
 
 
-def test_core_run_stops_by_ess(adaptive_sampling_iterator):
-    """Test that the sampling stops once the ESS criteria are met."""
+def test_core_run_stops_once_converged(adaptive_sampling_iterator):
+    """Test that the sampling stops once the criteria are met."""
     iterator = adaptive_sampling_iterator
     iterator.num_steps = 5
-    iterator.posterior_change_ess_criterion = 0.8
     iterator.prediction_ess_criterion = 0.5
-    results = {"posterior_change_ess": [0.9, 0.95], "prediction_ess": [0.6, 0.7]}
+    results = {"prediction_ess": [0.6, 0.7]}
     mock_steps(iterator, 1.0, results)
 
     iterator.core_run()
 
     iterator.write_results.assert_called_once()
-    np.testing.assert_array_equal(iterator.particles, [[0.1, 0.2], [0.3, 0.4]])
 
 
 def test_core_run_without_cs_div_criterion(adaptive_sampling_iterator):
@@ -467,7 +513,7 @@ def test_core_run_without_cs_div_criterion(adaptive_sampling_iterator):
     iterator = adaptive_sampling_iterator
     iterator.num_steps = 3
     iterator.cs_div_criterion = None
-    mock_steps(iterator, 0.0, {"posterior_change_ess": [], "prediction_ess": []})
+    mock_steps(iterator, 0.0, {"prediction_ess": []})
 
     iterator.core_run()
 

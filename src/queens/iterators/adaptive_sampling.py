@@ -14,12 +14,15 @@
 #
 """Adaptive sampling iterator."""
 
+import itertools
 import logging
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import jit
+from scipy.spatial.distance import cdist
+from scipy.special import logsumexp
 
 from queens.iterators._iterator import Iterator
 from queens.iterators.sequential_monte_carlo_chopin import SequentialMonteCarloChopin
@@ -50,24 +53,34 @@ class AdaptiveSampling(Iterator):
     ``experiments_to_simulate(samples)``, ``is_trained`` and
     ``contribution_mean_and_std(samples)`` (see :class:`LogpdfGaussianProcess`).
 
-    Two diagnostics are stored in every step, both the normalized effective sample size (ESS/N) of
-    importance weights, so that they do not depend on the units of the log-likelihood:
+    In every step, the SMC runs ``num_smc_runs`` times independently on the surrogate, and the
+    posterior is the pool of these runs with equal weights. With more than one run, every step
+    stores two energy distances (Szekely and Rizzo) between the particle sets of the runs, after
+    whitening with the covariance of the particles of this and the previous step (see
+    :func:`posterior_change_and_noise`):
 
-    - ``posterior_change_ess``: the conditional ESS of the weighted particles of the previous step,
-      reweighted by the change of the surrogate due to the update (see :func:`normalized_ess`);
-      1 means that the update did not change the posterior, a shift of the posterior by
-      :math:`\delta` standard deviations gives about :math:`e^{-\delta^2}`.
-    - ``prediction_ess``: the new samples, which are drawn from the posterior of the surrogate,
-      weighted by their prediction errors (simulated minus predicted log-likelihood, summed over
-      the simulated contributions); 1 means that the simulations confirm the posterior.
+    - ``energy_distance_change``: the mean distance between the runs of the previous and of this
+      step, i.e., the change of the posterior by the step plus the Monte Carlo noise of the SMC;
+    - ``energy_distance_noise``: the largest distance between two runs of the same step, i.e., the
+      Monte Carlo noise of the SMC alone.
 
-    The adaptive sampling stops once both meet their criterion in two consecutive steps, or once
-    the Cauchy-Schwarz divergence between consecutive posteriors falls below ``cs_div_criterion``.
+    With ``stop_by_energy_distance``, a step is converged if the change does not exceed the noise.
+    The distances compare the samples, not the densities, and are invariant to the units of the
+    parameters; they see the joint posterior, e.g., correlations and the weights of modes.
+
+    Every step also stores the normalized effective sample size (ESS/N) ``prediction_ess`` of the
+    new samples, which are drawn from the posterior of the surrogate, weighted by their prediction
+    errors (simulated minus predicted log-likelihood, summed over the simulated contributions);
+    1 means that the simulations confirm the posterior.
+
+    The adaptive sampling stops once every given criterion of these two is met in two consecutive
+    steps, or once the Cauchy-Schwarz divergence between consecutive posteriors falls below
+    ``cs_div_criterion``.
 
     For the information gain of the posterior over the prior, ``mean_log_likelihood -
     log_evidence``, every step also stores the log evidence of its SMC and the posterior mean of the
-    log-likelihood of its particles. Both refer to the surrogate of this step and to the prior of
-    ``parameters``; with ``insert_max_likelihood_sample``, the evidence is biased (see
+    log-likelihood of its particles, over all runs. Both refer to the surrogate of this step and to
+    the prior of ``parameters``; with ``insert_max_likelihood_sample``, the evidence is biased (see
     :meth:`SequentialMonteCarloChopin.get_log_evidence_and_mean_log_likelihood`).
 
     Attributes:
@@ -82,15 +95,17 @@ class AdaptiveSampling(Iterator):
         restart_file (str, opt): Result file path for restarts
         cs_div_criterion (float): Cauchy-Schwarz divergence stopping criterion threshold, None
                                   for no stopping by the Cauchy-Schwarz divergence
-        posterior_change_ess_criterion (float): Minimum ``posterior_change_ess``, None for none
+        num_smc_runs (int): Number of independent SMC runs in each step
+        stop_by_energy_distance (bool): Whether to stop once the energy distance of the change does
+                                        not exceed that of the noise
         prediction_ess_criterion (float): Minimum ``prediction_ess``, None for none
         visualization (obj, opt): Adaptive sampling visualization object
         prediction_error (np.ndarray): Prediction errors at the new samples of the current step,
                                        None if the surrogate was not trained before the step
-        posterior_change_ess (float): See above; None if the surrogate was not trained before
         prediction_ess (float): See above; None if the surrogate was not trained before
-        particles (np.ndarray): Particles of the last posterior, None before the first one
-        weights (np.ndarray): Weights of these particles
+        smc_run (np.ndarray): Index of the SMC run of each particle of the last posterior
+        energy_distance_change (float): See above; None in the first step or with a single run
+        energy_distance_noise (float): See above; None in the first step or with a single run
         log_evidence (float): Log evidence of the last posterior, see above
         mean_log_likelihood (float): Posterior mean of the log-likelihood of these particles
         x_train (np.ndarray): Training input samples
@@ -115,7 +130,8 @@ class AdaptiveSampling(Iterator):
         seed=41,
         restart_file=None,
         cs_div_criterion=0.01,
-        posterior_change_ess_criterion=None,
+        num_smc_runs=1,
+        stop_by_energy_distance=False,
         prediction_ess_criterion=None,
         visualization: AdaptiveSamplingVisualization | None = None,
     ):
@@ -139,14 +155,18 @@ class AdaptiveSampling(Iterator):
             restart_file (str, opt): Result file path for restarts.
             cs_div_criterion (float, opt): Cauchy-Schwarz divergence stopping criterion threshold,
                 None to not stop by it.
-            posterior_change_ess_criterion (float, opt): Minimum ``posterior_change_ess`` in two
-                consecutive steps, e.g., 0.8; None for no criterion
+            num_smc_runs (int, opt): Number of independent SMC runs in each step, each with the
+                particles of ``solving_iterator``; at least 2 for the energy distances
+            stop_by_energy_distance (bool, opt): Whether to stop once the energy distance of the
+                change does not exceed that of the noise in two consecutive steps
             prediction_ess_criterion (float, opt): Minimum ``prediction_ess`` in two consecutive
                 steps, e.g., 0.5; None for no criterion
             visualization (obj, opt): Visualization object
         """
         if not isinstance(solving_iterator, SequentialMonteCarloChopin):
             raise TypeError("solving_iterator must be a SequentialMonteCarloChopin instance")
+        if stop_by_energy_distance and num_smc_runs < 2:
+            raise ValueError("Stopping by the energy distance needs at least two SMC runs.")
         super().__init__(model, parameters, global_settings)
         self.seed = seed
         self.likelihood_model = likelihood_model
@@ -163,14 +183,15 @@ class AdaptiveSampling(Iterator):
         self.model_outputs = np.empty((0, self.likelihood_model.observations.size))
         self.model_outputs_failed = np.empty((0, self.likelihood_model.observations.size))
         self.visualization = visualization
-        self.posterior_change_ess_criterion = posterior_change_ess_criterion
+        self.num_smc_runs = num_smc_runs
+        self.stop_by_energy_distance = stop_by_energy_distance
         self.prediction_ess_criterion = prediction_ess_criterion
         self.insert_max_likelihood_sample = insert_max_likelihood_sample
         self.prediction_error = None
-        self.posterior_change_ess = None
         self.prediction_ess = None
-        self.particles = None
-        self.weights = None
+        self.smc_run = None
+        self.energy_distance_change = None
+        self.energy_distance_noise = None
         self.log_evidence = None
         self.mean_log_likelihood = None
 
@@ -191,24 +212,14 @@ class AdaptiveSampling(Iterator):
             _logger.info("Step: %i / %i", i + 1, self.num_steps)
             self.add_training_samples()
 
-            random_state = np.random.get_state()
-            self.solving_iterator.pre_run()  # We don't want that the random seed is set here.
-            np.random.set_state(random_state)
-
-            if self.insert_max_likelihood_sample:
-                # After each SMC resampling, insert the evaluated training point of
-                # highest log likelihood if it is absent from the particles. The log likelihood is
-                # NaN where not all experiments were simulated.
-                max_likelihood_sample = self.x_train[np.nanargmax(self.y_train[:, 0])]
-                self.solving_iterator.insert_sample_after_resampling(max_likelihood_sample)
-
-            self.solving_iterator.core_run()
-
-            particles, weights, log_posterior = self.solving_iterator.get_particles_and_weights()
-            self.particles, self.weights = particles, weights
-            self.log_evidence, self.mean_log_likelihood = (
-                self.solving_iterator.get_log_evidence_and_mean_log_likelihood()
-            )
+            runs = [self.run_smc() for _ in range(self.num_smc_runs)]
+            particles, weights, log_posterior, log_evidence, mean_log_likelihood = zip(*runs)
+            self.smc_run = np.repeat(np.arange(len(runs)), [len(p) for p in particles])
+            particles = np.concatenate(particles)
+            weights = np.concatenate(weights) / len(runs)
+            log_posterior = np.concatenate(log_posterior)
+            self.log_evidence = float(logsumexp(log_evidence) - np.log(len(runs)))
+            self.mean_log_likelihood = float(np.mean(mean_log_likelihood))
             _logger.info(
                 "Information gain over the prior: %.3f",
                 self.mean_log_likelihood - self.log_evidence,
@@ -233,9 +244,33 @@ class AdaptiveSampling(Iterator):
                     self.cs_div_criterion,
                 )
                 break
-            if self.ess_converged(results):
-                _logger.info("ESS criteria met. Stopping adaptive sampling.")
+            if self.converged(results):
+                _logger.info("Convergence criteria met. Stopping adaptive sampling.")
                 break
+
+    def run_smc(self):
+        """Run the SMC once on the current surrogate.
+
+        Returns:
+            tuple: Particles, weights, log posterior, log evidence and posterior mean of the
+            log-likelihood
+        """
+        random_state = np.random.get_state()
+        self.solving_iterator.pre_run()  # We don't want that the random seed is set here.
+        np.random.set_state(random_state)
+
+        if self.insert_max_likelihood_sample:
+            # After each SMC resampling, insert the evaluated training point of
+            # highest log likelihood if it is absent from the particles. The log likelihood is
+            # NaN where not all experiments were simulated.
+            max_likelihood_sample = self.x_train[np.nanargmax(self.y_train[:, 0])]
+            self.solving_iterator.insert_sample_after_resampling(max_likelihood_sample)
+
+        self.solving_iterator.core_run()
+        return (
+            *self.solving_iterator.get_particles_and_weights(),
+            *self.solving_iterator.get_log_evidence_and_mean_log_likelihood(),
+        )
 
     def add_training_samples(self):
         """Simulate the new samples and train the surrogate on all samples.
@@ -245,11 +280,9 @@ class AdaptiveSampling(Iterator):
         does not know well enough. Failed evaluations are filtered out.
         """
         experiments = self.model.experiments_to_simulate(self.x_train_new)
-        predicted, log_likelihood_before = None, None
+        predicted = None
         if self.model.is_trained:
             predicted = self.model.contribution_mean_and_std(self.x_train_new)[0]
-            if self.particles is not None:
-                log_likelihood_before = self.model.evaluate(self.particles)["result"]
         x_train_new = self.x_train_new
         _logger.info(
             "Simulating %i of %i new samples.",
@@ -278,11 +311,6 @@ class AdaptiveSampling(Iterator):
         self.model.initialize(
             self.x_train, contributions, self.likelihood_model.shifted_log_likelihood_upper_bound()
         )
-        self.posterior_change_ess = None
-        if log_likelihood_before is not None:
-            change = self.model.evaluate(self.particles)["result"] - log_likelihood_before
-            self.posterior_change_ess = normalized_ess(change, self.weights)
-            _logger.info("Posterior change ESS: %.3f", self.posterior_change_ess)
 
     def _prediction_error(self, x_train_new, predicted, contributions):
         """Prediction errors at the successfully simulated new samples.
@@ -315,27 +343,37 @@ class AdaptiveSampling(Iterator):
             )
         return errors
 
-    def ess_converged(self, results):
-        """Whether the last two steps meet every given ESS criterion.
+    def converged(self, results):
+        """Whether the last two steps meet every given criterion.
+
+        The criteria are ``prediction_ess_criterion`` and ``stop_by_energy_distance``; the
+        Cauchy-Schwarz divergence is checked on its own.
 
         Args:
             results (dict): All results stored so far
 
         Returns:
-            bool: True if at least one ESS criterion is given and all given ones are met
+            bool: True if at least one criterion is given and all given ones are met
         """
-        checks = [
-            (criterion, results[key][-2:])
-            for criterion, key in [
-                (self.posterior_change_ess_criterion, "posterior_change_ess"),
-                (self.prediction_ess_criterion, "prediction_ess"),
-            ]
-            if criterion is not None
-        ]
-        return bool(checks) and all(
-            len(values) == 2 and None not in values and min(values) >= criterion
-            for criterion, values in checks
-        )
+        steps_meeting = []  # per criterion: whether each of the last two steps meets it
+        if self.prediction_ess_criterion is not None:
+            steps_meeting.append(
+                [
+                    value is not None and value >= self.prediction_ess_criterion
+                    for value in results["prediction_ess"][-2:]
+                ]
+            )
+        if self.stop_by_energy_distance:
+            steps_meeting.append(
+                [
+                    change is not None and change <= noise
+                    for change, noise in zip(
+                        results["energy_distance_change"][-2:],
+                        results["energy_distance_noise"][-2:],
+                    )
+                ]
+            )
+        return bool(steps_meeting) and all(len(m) == 2 and all(m) for m in steps_meeting)
 
     def _filter_failed_evaluations(self):
         """Filter failed evaluations, as defined by the likelihood model.
@@ -428,6 +466,7 @@ class AdaptiveSampling(Iterator):
             results (dict): All results stored so far, including the current step
         """
         result_file = self.global_settings.result_file(".pickle")
+        self.energy_distance_change, self.energy_distance_noise = None, None
 
         if iteration == 0 and not self.restart_file:
             results = {
@@ -442,8 +481,10 @@ class AdaptiveSampling(Iterator):
                 "log_posterior": [],
                 "cs_div": [],
                 "prediction_error": [],
-                "posterior_change_ess": [],
                 "prediction_ess": [],
+                "smc_run": [],
+                "energy_distance_change": [],
+                "energy_distance_noise": [],
                 "log_evidence": [],
                 "mean_log_likelihood": [],
             }
@@ -458,6 +499,19 @@ class AdaptiveSampling(Iterator):
             samples_curr = particles[np.random.choice(np.arange(weights.size), 5_000, p=weights)]
             cs_div = float(cauchy_schwarz_divergence(samples_prev, samples_curr))
             _logger.info("Cauchy Schwarz divergence: %.2e", cs_div)
+            smc_run_prev = (results.get("smc_run") or [None])[-1]  # none in earlier results
+            if self.num_smc_runs > 1 and smc_run_prev is not None and smc_run_prev.max() > 0:
+                self.energy_distance_change, self.energy_distance_noise = (
+                    posterior_change_and_noise(
+                        split_runs(particles_prev, weights_prev, smc_run_prev),
+                        split_runs(particles, weights, self.smc_run),
+                    )
+                )
+                _logger.info(
+                    "Energy distance of the change: %.3g, of the noise: %.3g",
+                    self.energy_distance_change,
+                    self.energy_distance_noise,
+                )
 
         results["x_train"].append(self.x_train)
         results["x_train_failed"].append(self.x_train_failed)
@@ -473,8 +527,10 @@ class AdaptiveSampling(Iterator):
         num_steps_before = len(results["cs_div"]) - 1
         for key in [
             "prediction_error",
-            "posterior_change_ess",
             "prediction_ess",
+            "smc_run",
+            "energy_distance_change",
+            "energy_distance_noise",
             "log_evidence",
             "mean_log_likelihood",
         ]:
@@ -489,36 +545,87 @@ class AdaptiveSampling(Iterator):
         """Post run."""
 
 
-def normalized_ess(log_weights, previous_weights=None):
-    r"""Normalized effective sample size of importance weights.
-
-    For particles that already carry weights :math:`W_i` (normalized to sum to 1), this is the
-    conditional ESS of Zhou, Johansen and Aston (2016, J. Comput. Graph. Stat. 25(3)) of the
-    incremental weights :math:`w_i`:
-
-    .. math::
-        \frac{\left(\sum_i W_i w_i\right)^2}{\sum_i W_i w_i^2}
-        \approx \frac{1}{1 + \chi^2(\pi \| \pi_{\text{previous}})}.
-
-    By the Cauchy-Schwarz inequality, it lies in (0, 1] for any :math:`W_i` and is 1 only if the
-    :math:`w_i` are equal wherever :math:`W_i > 0`. Without previous weights, it is the usual ESS/N.
+def normalized_ess(log_weights):
+    """Effective sample size of importance weights divided by their number.
 
     Args:
-        log_weights (np.ndarray): Logarithms of the (incremental) importance weights
-        previous_weights (np.ndarray, opt): Non-negative weights of the particles, uniform if None
+        log_weights (np.ndarray): Logarithms of the importance weights
 
     Returns:
-        float: Normalized ESS in (0, 1]; 1 for no particles
+        float: ESS/N between 1/N and 1; 1 for no weights
     """
-    log_weights = np.asarray(log_weights, dtype=float)
     if log_weights.size == 0:
         return 1.0
-    if previous_weights is None:
-        previous_weights = np.ones(log_weights.size)
-    positive = previous_weights > 0
-    previous = previous_weights[positive] / np.sum(previous_weights[positive])
-    weights = np.exp(log_weights[positive] - np.max(log_weights[positive]))
-    return float(np.sum(previous * weights) ** 2 / np.sum(previous * weights**2))
+    weights = np.exp(log_weights - np.max(log_weights))
+    return float(np.sum(weights) ** 2 / (weights.size * np.sum(weights**2)))
+
+
+def split_runs(particles, weights, smc_run):
+    """Split pooled particles into the particle sets of their SMC runs.
+
+    Args:
+        particles (np.ndarray): Particles of all runs
+        weights (np.ndarray): Their weights
+        smc_run (np.ndarray): Index of the SMC run of each particle
+
+    Returns:
+        list: Particles and weights of each run
+    """
+    return [(particles[smc_run == run], weights[smc_run == run]) for run in np.unique(smc_run)]
+
+
+def posterior_change_and_noise(runs_before, runs_after, num_samples=5_000):
+    """Energy distances between SMC runs across two steps and within each step.
+
+    Each run is represented by ``num_samples`` samples of deterministic systematic resampling. All
+    samples are whitened with their covariance, so that the distances do not depend on the units
+    of the parameters. The energy distance of Szekely and Rizzo of two sample sets X and Y is
+    2 E|X - Y| - E|X - X'| - E|Y - Y'|.
+
+    Args:
+        runs_before (list): Particles and weights of each SMC run of the previous step
+        runs_after (list): Particles and weights of each SMC run of the current step
+        num_samples (int, opt): Number of samples of each run
+
+    Returns:
+        change (float): Mean energy distance between a run of the previous and one of the current
+                        step
+        noise (float): Largest energy distance between two runs of the same step
+    """
+    samples = [systematic_resampling(*run, num_samples) for run in runs_before + runs_after]
+    covariance = np.atleast_2d(np.cov(np.concatenate(samples), rowvar=False))
+    whitening = np.linalg.cholesky(np.linalg.inv(covariance))
+    samples = [sample @ whitening for sample in samples]
+
+    mean_distance = np.zeros((len(samples), len(samples)))
+    for i, j in itertools.combinations_with_replacement(range(len(samples)), 2):
+        mean_distance[i, j] = mean_distance[j, i] = cdist(samples[i], samples[j]).mean()
+    self_distance = np.diag(mean_distance)
+    energy_distance = 2 * mean_distance - self_distance[:, np.newaxis] - self_distance
+    num_before = len(runs_before)
+    change = energy_distance[:num_before, num_before:].mean()
+    noise = max(
+        energy_distance[i, j]
+        for runs in (range(num_before), range(num_before, len(samples)))
+        for i, j in itertools.combinations(runs, 2)
+    )
+    return float(change), float(noise)
+
+
+def systematic_resampling(particles, weights, num_samples):
+    """Systematic resampling with a fixed offset, which is deterministic.
+
+    Args:
+        particles (np.ndarray): Particles
+        weights (np.ndarray): Their non-negative weights
+        num_samples (int): Number of samples
+
+    Returns:
+        np.ndarray: Resampled particles
+    """
+    cumulative_weights = np.cumsum(weights) / np.sum(weights)
+    indices = np.searchsorted(cumulative_weights, (np.arange(num_samples) + 0.5) / num_samples)
+    return particles[np.minimum(indices, len(particles) - 1)]
 
 
 @jit
