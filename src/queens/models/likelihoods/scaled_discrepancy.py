@@ -113,6 +113,8 @@ class ScaledDiscrepancy(Likelihood):
         fixed_scale: Scales that are not updated, NaN for those that are updated; None if all are
             updated
         scale: Scale of each discrepancy, None before the first update
+        best_sample: Best sample theta* that defines the updated scales, None before the first
+            update
     """
 
     @log_init_args
@@ -154,6 +156,7 @@ class ScaledDiscrepancy(Likelihood):
         self.scale_factor = scale_factor
         self.fixed_scale = None
         self.scale = None
+        self.best_sample = None
         if fixed_scale is not None:
             self.fixed_scale = np.asarray(fixed_scale, dtype=float).reshape(-1)
             if self.fixed_scale.size != self.num_discrepancies or np.any(self.fixed_scale <= 0):
@@ -279,8 +282,25 @@ class ScaledDiscrepancy(Likelihood):
         self.scale = self.scale_factor * np.where(
             np.isnan(fixed_scale), discrepancies[best], fixed_scale
         )
-        _logger.info("Scales of the discrepancies: %s (sample %i)", self.scale, best)
+        self.best_sample = None if samples is None else np.array(samples[best])
+        _logger.info(
+            "Scales of the discrepancies: %s, geometric mean %.3g (sample %i)",
+            self.scale,
+            np.exp(np.mean(np.log(self.scale))),
+            best,
+        )
         return discrepancies
+
+    def updated_parameters(self) -> dict:
+        """Parameters set from the training data, e.g., to store them.
+
+        Returns:
+            The scales and the best sample that defines the updated ones
+        """
+        return {
+            "scale": None if self.scale is None else np.array(self.scale),
+            "best_sample": self.best_sample,
+        }
 
     def failed_samples(self, model_outputs: np.ndarray) -> np.ndarray:
         """Samples with a failed simulation (infinite discrepancy).

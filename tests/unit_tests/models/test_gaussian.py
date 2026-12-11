@@ -232,3 +232,16 @@ def test_adaptive_sampling_interface():
     np.testing.assert_allclose(
         gauss_lik_obj.shifted_log_likelihood_contributions(outputs[:1] + [1.0, 0.0, 0.0]), [[-1.0]]
     )
+
+
+def test_updated_parameters():
+    """Test that the MAP noise covariance is set from the training data."""
+    observations = np.array([1.0, 2.0])
+    fixed = Gaussian(Mock(), observations, noise_type="fixed_variance", noise_value=0.5)
+    assert not fixed.updated_parameters()
+
+    map_noise = Gaussian(Mock(), observations, noise_type="MAP_jeffrey_variance")
+    map_noise.update_from_training_data(None, np.array([[2.0, 2.0], [1.0, 3.0]]), None)
+    np.testing.assert_allclose(
+        map_noise.updated_parameters()["covariance"], map_noise.normal_distribution.covariance
+    )

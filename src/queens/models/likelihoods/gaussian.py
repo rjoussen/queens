@@ -162,6 +162,16 @@ class Gaussian(Likelihood):
             self.update_covariance(model_outputs)
         return model_outputs
 
+    def updated_parameters(self):
+        """Parameters set from the training data, e.g., to store them.
+
+        Returns:
+            dict: The noise covariance for the MAP noise types, nothing otherwise
+        """
+        if self.noise_type.startswith("MAP"):
+            return {"covariance": np.array(self.normal_distribution.covariance)}
+        return {}
+
     def shifted_log_likelihood_contributions(self, model_outputs):
         """Shifted log-likelihood (zero at zero residual) as one contribution.
 

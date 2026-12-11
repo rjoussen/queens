@@ -14,6 +14,7 @@
 #
 """Unit tests for the AdaptiveSampling iterator."""
 
+import logging
 from unittest.mock import Mock
 
 import numpy as np
@@ -23,6 +24,7 @@ from queens.distributions.normal import Normal
 from queens.iterators.adaptive_sampling import (
     AdaptiveSampling,
     normalized_ess,
+    parameters_changed,
     posterior_change_and_noise,
     systematic_resampling,
 )
@@ -358,6 +360,43 @@ def test_prediction_error(adaptive_sampling_iterator):
     np.testing.assert_allclose(iterator.prediction_error, [-0.6, 1.0])
     assert iterator.prediction_ess == pytest.approx(normalized_ess(np.array([-0.6, 1.0])))
     np.testing.assert_array_equal(iterator.model.initialize.call_args.args[1], 2.0 * contributions)
+    # The predictions at all new samples are kept, also at those that failed or were not simulated.
+    np.testing.assert_array_equal(
+        iterator.predicted_samples, [[0.1, 0.2], [0.3, 0.4], [0.7, 0.8], [0.9, 1.0]]
+    )
+    np.testing.assert_array_equal(
+        iterator.predicted_contributions,
+        iterator.model.contribution_mean_and_std.return_value[0],
+    )
+    np.testing.assert_array_equal(iterator.predicted_contribution_std, np.ones((4, 3)))
+
+
+def test_parameters_changed():
+    """Test the comparison of likelihood parameters."""
+    before = {"scale": np.array([1.0, 2.0]), "best_sample": np.array([0.1, 0.2])}
+    assert not parameters_changed(before, {key: value.copy() for key, value in before.items()})
+    assert parameters_changed(before, {**before, "scale": np.array([1.0, 2.5])})
+    assert parameters_changed(before, {"scale": before["scale"]})
+    assert not parameters_changed({}, {})
+
+
+def test_log_step_summary(adaptive_sampling_iterator, caplog):
+    """Test that one log line summarizes the diagnostics of a step."""
+    iterator = adaptive_sampling_iterator
+    iterator.x_train = np.zeros((7, 2))
+    iterator.likelihood_parameters_changed = True
+    iterator.prediction_error = np.array([-0.5, 2.0])
+    iterator.prediction_ess = 0.6
+    iterator.log_evidence, iterator.mean_log_likelihood = -3.0, -1.0
+
+    with caplog.at_level(logging.INFO):
+        iterator.log_step_summary()
+
+    assert caplog.messages == [
+        "Step summary: 7 training samples; likelihood parameters changed: True; prediction "
+        "errors: median |e| 1.25, max |e| 2 at 2 samples; prediction ESS: 0.6; energy distance "
+        "change: -, noise: -; information gain: 2"
+    ]
 
 
 def test_normalized_ess():
@@ -489,6 +528,8 @@ def test_energy_distances_in_results(adaptive_sampling_iterator, global_settings
     results = load_result(global_settings.result_file(".pickle"))
     assert set(results["smc_run"][-1]) == {0, 1}
     assert results["energy_distance_change"][0] is None
+    assert results["likelihood_parameters"] == [{}, {}]  # fixed noise
+    assert len(results["predicted_contributions"]) == 2
     assert results["energy_distance_change"][1] > 0
     assert results["energy_distance_noise"][1] > 0
 

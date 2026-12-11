@@ -70,6 +70,16 @@ def test_update_scale_fixed_point():
     np.testing.assert_array_equal(likelihood.scale, [2.0, 1.0])
 
 
+def test_updated_parameters():
+    """Test that the scales and the best sample are stored."""
+    likelihood = likelihood_of()
+    samples = np.array([[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]])
+    likelihood.update_scale(samples, DISCREPANCIES)
+    parameters = likelihood.updated_parameters()
+    np.testing.assert_array_equal(parameters["scale"], [2.0, 1.0])
+    np.testing.assert_array_equal(parameters["best_sample"], [0.3, 0.4])
+
+
 def test_scale_with_several_fixed_points():
     """Test that the geometric mean selects among several fixed points."""
     discrepancies = np.array(

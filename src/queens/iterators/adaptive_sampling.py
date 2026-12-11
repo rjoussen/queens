@@ -48,6 +48,8 @@ class AdaptiveSampling(Iterator):
     - ``shifted_log_likelihood_contributions(model_outputs)``: contributions of shape
       (num_samples, num_contributions), NaN where not simulated
     - ``shifted_log_likelihood_upper_bound()``: default upper bound for the surrogate
+    - ``updated_parameters()``: dictionary of the parameters set from the training data, e.g.,
+      the scales and the best sample of :class:`ScaledDiscrepancy`; stored in every step
 
     The surrogate model has to provide ``initialize(x_train, contributions, upper_bound)``,
     ``experiments_to_simulate(samples)``, ``is_trained`` and
@@ -73,6 +75,12 @@ class AdaptiveSampling(Iterator):
     errors (simulated minus predicted log-likelihood, summed over the simulated contributions);
     1 means that the simulations confirm the posterior. The errors refer to the likelihood that the
     surrogate learned, i.e., before the update of the likelihood's parameters (e.g., the scales).
+
+    Every step also stores the predictions of the surrogate at the new samples of the step, before
+    they are simulated (``predicted_samples``, ``predicted_contributions`` and
+    ``predicted_contribution_std``), so that diagnostics such as the prediction errors can be
+    recomputed, e.g., for a subset of the experiments. One log line per step summarizes the
+    diagnostics.
 
     The adaptive sampling stops once every given criterion of these two is met in two consecutive
     steps, or once the Cauchy-Schwarz divergence between consecutive posteriors falls below
@@ -104,6 +112,12 @@ class AdaptiveSampling(Iterator):
         prediction_error (np.ndarray): Prediction errors at the new samples of the current step,
                                        None if the surrogate was not trained before the step
         prediction_ess (float): See above; None if the surrogate was not trained before
+        predicted_samples (np.ndarray): New samples of the current step, None if the surrogate was
+                                        not trained before the step
+        predicted_contributions (np.ndarray): Predicted mean of the contributions at these samples
+        predicted_contribution_std (np.ndarray): Predicted standard deviation of the contributions
+        likelihood_parameters (dict): Parameters of the likelihood model set from the training data
+        likelihood_parameters_changed (bool): Whether the current step changed them
         smc_run (np.ndarray): Index of the SMC run of each particle of the last posterior
         energy_distance_change (float): See above; None in the first step or with a single run
         energy_distance_noise (float): See above; None in the first step or with a single run
@@ -208,6 +222,11 @@ class AdaptiveSampling(Iterator):
         self.insert_max_likelihood_sample = insert_max_likelihood_sample
         self.prediction_error = None
         self.prediction_ess = None
+        self.predicted_samples = None
+        self.predicted_contributions = None
+        self.predicted_contribution_std = None
+        self.likelihood_parameters = None
+        self.likelihood_parameters_changed = False
         self.smc_run = None
         self.energy_distance_change = None
         self.energy_distance_noise = None
@@ -246,6 +265,7 @@ class AdaptiveSampling(Iterator):
             self.x_train_new = self.choose_new_samples(particles, weights)
 
             cs_div, results = self.write_results(particles, weights, log_posterior, i)
+            self.log_step_summary()
             if self.visualization is not None:
                 self.visualization.plot(
                     results,
@@ -299,9 +319,11 @@ class AdaptiveSampling(Iterator):
         does not know well enough. Failed evaluations are filtered out.
         """
         experiments = self.model.experiments_to_simulate(self.x_train_new)
-        predicted = None
+        predicted, predicted_std, self.predicted_samples = None, None, None
         if self.model.is_trained:
-            predicted = self.model.contribution_mean_and_std(self.x_train_new)[0]
+            predicted, predicted_std = self.model.contribution_mean_and_std(self.x_train_new)
+            self.predicted_samples = self.x_train_new
+        self.predicted_contributions, self.predicted_contribution_std = predicted, predicted_std
         x_train_new = self.x_train_new
         _logger.info(
             "Simulating %i of %i new samples.",
@@ -327,6 +349,11 @@ class AdaptiveSampling(Iterator):
             self.x_train, self.model_outputs, self.model
         )
         self._filter_failed_evaluations()  # of experiments simulated for the update
+        parameters = self.likelihood_model.updated_parameters()
+        self.likelihood_parameters_changed = self.likelihood_parameters is not None and (
+            parameters_changed(self.likelihood_parameters, parameters)
+        )
+        self.likelihood_parameters = parameters
         _logger.info("Training samples: %i (successful)", self.x_train.shape[0])
         contributions = self.likelihood_model.shifted_log_likelihood_contributions(
             self.model_outputs
@@ -357,15 +384,34 @@ class AdaptiveSampling(Iterator):
         train_index, new_index = np.nonzero(is_new)
         difference = contributions[train_index] - predicted[new_index]
         simulated = ~np.isnan(difference)
-        errors = np.where(simulated, difference, 0.0).sum(axis=1)[simulated.any(axis=1)]
-        if errors.size > 0:
-            _logger.info(
-                "Prediction errors at %i new samples: median %.3g, max %.3g",
-                errors.size,
-                np.median(np.abs(errors)),
-                np.max(np.abs(errors)),
+        return np.where(simulated, difference, 0.0).sum(axis=1)[simulated.any(axis=1)]
+
+    def log_step_summary(self):
+        """Log the diagnostics of the current step in one line."""
+
+        def text(value):
+            return "-" if value is None else f"{value:.3g}"
+
+        errors = self.prediction_error
+        if errors is None or errors.size == 0:
+            errors_text = "-"
+        else:
+            errors_text = (
+                f"median |e| {np.median(np.abs(errors)):.3g}, max |e| {np.max(np.abs(errors)):.3g}"
+                f" at {errors.size} samples"
             )
-        return errors
+        _logger.info(
+            "Step summary: %i training samples; likelihood parameters changed: %s; prediction "
+            "errors: %s; prediction ESS: %s; energy distance change: %s, noise: %s; information "
+            "gain: %s",
+            len(self.x_train),
+            self.likelihood_parameters_changed,
+            errors_text,
+            text(self.prediction_ess),
+            text(self.energy_distance_change),
+            text(self.energy_distance_noise),
+            text(self.mean_log_likelihood - self.log_evidence),
+        )
 
     def converged(self, results):
         """Whether the last two steps meet every given criterion.
@@ -506,6 +552,10 @@ class AdaptiveSampling(Iterator):
                 "cs_div": [],
                 "prediction_error": [],
                 "prediction_ess": [],
+                "predicted_samples": [],
+                "predicted_contributions": [],
+                "predicted_contribution_std": [],
+                "likelihood_parameters": [],
                 "smc_run": [],
                 "energy_distance_change": [],
                 "energy_distance_noise": [],
@@ -531,11 +581,6 @@ class AdaptiveSampling(Iterator):
                         split_runs(particles, weights, self.smc_run),
                     )
                 )
-                _logger.info(
-                    "Energy distance of the change: %.3g, of the noise: %.3g",
-                    self.energy_distance_change,
-                    self.energy_distance_noise,
-                )
 
         results["x_train"].append(self.x_train)
         results["x_train_failed"].append(self.x_train_failed)
@@ -552,6 +597,10 @@ class AdaptiveSampling(Iterator):
         for key in [
             "prediction_error",
             "prediction_ess",
+            "predicted_samples",
+            "predicted_contributions",
+            "predicted_contribution_std",
+            "likelihood_parameters",
             "smc_run",
             "energy_distance_change",
             "energy_distance_noise",
@@ -582,6 +631,21 @@ def normalized_ess(log_weights):
         return 1.0
     weights = np.exp(log_weights - np.max(log_weights))
     return float(np.sum(weights) ** 2 / (weights.size * np.sum(weights**2)))
+
+
+def parameters_changed(before, after):
+    """Whether two dictionaries of likelihood parameters differ.
+
+    Args:
+        before (dict): Parameters before
+        after (dict): Parameters after
+
+    Returns:
+        bool: True if a parameter was added, removed or changed
+    """
+    return before.keys() != after.keys() or any(
+        not np.array_equal(before[key], after[key]) for key in before
+    )
 
 
 def split_runs(particles, weights, smc_run):
