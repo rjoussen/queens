@@ -71,7 +71,8 @@ class AdaptiveSampling(Iterator):
     Every step also stores the normalized effective sample size (ESS/N) ``prediction_ess`` of the
     new samples, which are drawn from the posterior of the surrogate, weighted by their prediction
     errors (simulated minus predicted log-likelihood, summed over the simulated contributions);
-    1 means that the simulations confirm the posterior.
+    1 means that the simulations confirm the posterior. The errors refer to the likelihood that the
+    surrogate learned, i.e., before the update of the likelihood's parameters (e.g., the scales).
 
     The adaptive sampling stops once every given criterion of these two is met in two consecutive
     steps, or once the Cauchy-Schwarz divergence between consecutive posteriors falls below
@@ -293,6 +294,16 @@ class AdaptiveSampling(Iterator):
         self.x_train = np.concatenate([self.x_train, self.x_train_new], axis=0)
         self.model_outputs = np.concatenate([self.model_outputs, model_outputs], axis=0)
         self._filter_failed_evaluations()
+        self.prediction_error, self.prediction_ess = None, None
+        if predicted is not None:
+            # Errors under the likelihood that the surrogate learned, before its update.
+            self.prediction_error = self._prediction_error(
+                x_train_new,
+                predicted,
+                self.likelihood_model.shifted_log_likelihood_contributions(self.model_outputs),
+            )
+            errors = self.prediction_error  # none if nothing was simulated: ESS/N of 1
+            self.prediction_ess = normalized_ess(errors)
 
         self.model_outputs = self.likelihood_model.update_from_training_data(
             self.x_train, self.model_outputs, self.model
@@ -303,11 +314,6 @@ class AdaptiveSampling(Iterator):
             self.model_outputs
         )
         self.y_train = contributions.sum(axis=1, keepdims=True)  # NaN if not fully simulated
-        self.prediction_error, self.prediction_ess = None, None
-        if predicted is not None:
-            self.prediction_error = self._prediction_error(x_train_new, predicted, contributions)
-            errors = self.prediction_error  # none if nothing was simulated: ESS/N of 1
-            self.prediction_ess = normalized_ess(errors)
         self.model.initialize(
             self.x_train, contributions, self.likelihood_model.shifted_log_likelihood_upper_bound()
         )

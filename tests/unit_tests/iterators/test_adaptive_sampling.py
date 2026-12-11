@@ -336,7 +336,7 @@ def test_prediction_error(adaptive_sampling_iterator):
         [[1.0, 1.0, 1.0], [np.inf, 1.0, 1.0], [1.0, np.nan, np.nan], [np.nan, np.nan, np.nan]]
     )
     likelihood_model.update_from_training_data.side_effect = lambda x, outputs, surrogate: outputs
-    likelihood_model.shifted_log_likelihood_contributions.return_value = np.array(
+    contributions = np.array(
         [
             [-1.0, -1.0, -1.0],
             [-0.5, -1.0, -2.0],
@@ -344,12 +344,20 @@ def test_prediction_error(adaptive_sampling_iterator):
             [np.nan, np.nan, np.nan],
         ]
     )
+    # Before and after the update of the likelihood's parameters, e.g., the scales.
+    likelihood_model.shifted_log_likelihood_contributions.side_effect = [
+        contributions,
+        2.0 * contributions,
+    ]
     likelihood_model.shifted_log_likelihood_upper_bound.return_value = 0.0
 
     iterator.add_training_samples()
 
+    # The errors refer to the likelihood that the surrogate learned, before the update; the
+    # surrogate learns the likelihood after the update.
     np.testing.assert_allclose(iterator.prediction_error, [-0.6, 1.0])
     assert iterator.prediction_ess == pytest.approx(normalized_ess(np.array([-0.6, 1.0])))
+    np.testing.assert_array_equal(iterator.model.initialize.call_args.args[1], 2.0 * contributions)
 
 
 def test_normalized_ess():
