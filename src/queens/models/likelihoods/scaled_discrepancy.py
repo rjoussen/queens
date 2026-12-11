@@ -57,8 +57,20 @@ class ScaledDiscrepancy(Likelihood):
     ratios is at least their geometric mean, which is at least 1. Several samples can be most likely
     under their own scales, e.g., compromises that sacrifice different experiments; the geometric
     mean selects one of them, independently of the order of the samples and of the units of the
-    discrepancies. Alternatively, fixed scales can be given, e.g., the discrepancies of a separately
-    optimized best fit; they are not updated.
+    discrepancies.
+
+    Alternatively, fixed scales can be given for all or some of the discrepancies, e.g., the
+    discrepancies of a separately optimized best fit, or those of the experiments of an earlier
+    stage of a joint calibration; they are not updated. With some scales fixed (set :math:`F`),
+    profiling out the other scales gives :math:`\theta^*` as the evaluated sample with the
+    smallest
+
+    .. math::
+        \sum_{j \notin F} \log D_j + \frac{1}{q} \sum_{j \in F} \left( \frac{D_j}{s_j}
+        \right)^q,
+
+    which keeps the property that :math:`\theta^*` is the most likely sample under its own scales,
+    since :math:`x^q / q \geq 1 / q + \log x`. The scale factor does not enter the choice.
 
     Each experiment depends only on a few inputs, e.g., the parameters shared by all experiments
     and its own ones, given by ``experiment_inputs``. One evaluation of the forward model
@@ -98,7 +110,8 @@ class ScaledDiscrepancy(Likelihood):
         num_discrepancies: Number of discrepancies of a sample
         exponent: Exponent q of the loss, 2 (quadratic) or 1 (linear)
         scale_factor: Factor c on the scales, e.g., 0.5 or 2 to check the sensitivity
-        fixed_scale: Scales that are not updated, None if the scales are updated
+        fixed_scale: Scales that are not updated, NaN for those that are updated; None if all are
+            updated
         scale: Scale of each discrepancy, None before the first update
     """
 
@@ -127,7 +140,8 @@ class ScaledDiscrepancy(Likelihood):
             exponent: Exponent q of the loss, e.g., 1 for flatter tails than the quadratic loss
             scale_factor: Factor on the scales
             fixed_scale: Scales that are not updated, e.g., the discrepancies of a separately
-                optimized best fit. If None, the scales are updated from the evaluated samples.
+                optimized best fit, with NaN for the scales that are updated from the evaluated
+                samples. If None, all scales are updated.
         """
         super().__init__(forward_model, np.zeros(num_experiments * num_outputs_per_experiment))
         self.experiment_inputs = experiment_inputs
@@ -143,8 +157,22 @@ class ScaledDiscrepancy(Likelihood):
         if fixed_scale is not None:
             self.fixed_scale = np.asarray(fixed_scale, dtype=float).reshape(-1)
             if self.fixed_scale.size != self.num_discrepancies or np.any(self.fixed_scale <= 0):
-                raise ValueError("The fixed scales must be one positive value per discrepancy.")
-            self.scale = self.scale_factor * self.fixed_scale
+                raise ValueError(
+                    "The fixed scales must be one positive value (or NaN) per discrepancy."
+                )
+            if self._all_scales_fixed():
+                self.scale = self.scale_factor * self.fixed_scale
+            else:
+                _logger.info(
+                    "Best sample for the %i updated of %i scales: the smallest sum of the "
+                    "logarithms of the updated discrepancies plus the loss of the fixed ones.",
+                    np.isnan(self.fixed_scale).sum(),
+                    self.num_discrepancies,
+                )
+
+    def _all_scales_fixed(self) -> bool:
+        """Whether every scale is fixed."""
+        return self.fixed_scale is not None and not np.isnan(self.fixed_scale).any()
 
     def _discrepancies(self, model_outputs: ArrayLike) -> np.ndarray:
         """Discrepancies of shape (num_samples, num_discrepancies)."""
@@ -213,7 +241,7 @@ class ScaledDiscrepancy(Likelihood):
         of their column. Without predictions, samples with experiments that were not simulated do
         not compete. The experiments of the best sample that were not simulated are simulated, and
         the ranking is repeated, until the best sample is completely simulated. Fixed scales are
-        kept.
+        kept and enter the choice of the best sample (see :func:`best_sample`).
 
         Args:
             samples: Samples of shape (num_samples, num_parameters)
@@ -226,8 +254,11 @@ class ScaledDiscrepancy(Likelihood):
         """
         discrepancies = np.array(self._discrepancies(discrepancies))
         missing = np.isnan(discrepancies)
-        if self.fixed_scale is not None:
+        if self._all_scales_fixed():
             return discrepancies
+        fixed_scale = self.fixed_scale
+        if fixed_scale is None:
+            fixed_scale = np.full(self.num_discrepancies, np.nan)
         if predicted is None:
             predicted = np.full(discrepancies.shape, np.inf)
         # A prediction better than every simulation of its column (e.g., a vanishing one) ranks
@@ -235,7 +266,9 @@ class ScaledDiscrepancy(Likelihood):
         smallest = np.min(np.where(missing, np.inf, discrepancies), axis=0)
         predicted = np.maximum(predicted, np.where(np.isfinite(smallest), smallest, 0.0))
         while True:
-            best = best_sample(np.where(missing, predicted, discrepancies))
+            best = best_sample(
+                np.where(missing, predicted, discrepancies), fixed_scale, self.exponent
+            )
             if not missing[best].any():
                 break
             simulate = missing[best].reshape(self.num_experiments, -1).any(axis=1)
@@ -243,7 +276,9 @@ class ScaledDiscrepancy(Likelihood):
             new = self.evaluate_experiments(samples[best : best + 1], simulate[np.newaxis])[0]
             discrepancies[best] = np.where(missing[best], new, discrepancies[best])
             missing[best] = False
-        self.scale = self.scale_factor * discrepancies[best]
+        self.scale = self.scale_factor * np.where(
+            np.isnan(fixed_scale), discrepancies[best], fixed_scale
+        )
         _logger.info("Scales of the discrepancies: %s (sample %i)", self.scale, best)
         return discrepancies
 
@@ -277,7 +312,7 @@ class ScaledDiscrepancy(Likelihood):
         Returns:
             The discrepancies with the experiments simulated for the scales
         """
-        if self.fixed_scale is not None:
+        if self._all_scales_fixed():
             return model_outputs
         predicted = None
         if np.isnan(model_outputs).any() and surrogate.is_trained:
@@ -360,22 +395,34 @@ class ScaledDiscrepancy(Likelihood):
         raise NotImplementedError("The gradient of ScaledDiscrepancy is not implemented.")
 
 
-def best_sample(discrepancies: np.ndarray) -> int:
-    """Index of the sample with the smallest geometric mean.
+def best_sample(
+    discrepancies: np.ndarray, fixed_scale: np.ndarray | None = None, exponent: float = 2.0
+) -> int:
+    """Index of the sample of maximum profile likelihood.
 
-    It is the most likely sample under its own scales. Non-finite discrepancies, e.g., of failed
-    simulations, rule a sample out.
+    Without fixed scales, it is the sample with the smallest geometric mean; with fixed scales,
+    the sum of the logarithms of the other discrepancies plus the loss of the fixed ones is
+    minimized (see :class:`ScaledDiscrepancy`). It is the most likely sample under its own scales.
+    Non-finite discrepancies, e.g., of failed simulations, rule a sample out.
 
     Args:
         discrepancies: Discrepancies of shape (num_samples, num_discrepancies)
+        fixed_scale: Fixed scales, NaN for the updated ones; None if none is fixed
+        exponent: Exponent q of the loss
 
     Returns:
         Index of the best sample
     """
     discrepancies = np.asarray(discrepancies, dtype=float)
+    if fixed_scale is None:
+        fixed_scale = np.full(discrepancies.shape[1], np.nan)
+    fixed = ~np.isnan(fixed_scale)
     complete = np.flatnonzero(np.all(np.isfinite(discrepancies), axis=1))
     if complete.size == 0:
         raise ValueError("No sample with finite values of every discrepancy.")
-    if np.any(discrepancies[complete] == 0):
+    updated = discrepancies[complete][:, ~fixed]
+    if np.any(updated == 0):
         raise ValueError("A vanishing discrepancy cannot serve as the scale.")
-    return int(complete[np.argmin(np.sum(np.log(discrepancies[complete]), axis=1))])
+    loss_of_fixed = (discrepancies[complete][:, fixed] / fixed_scale[fixed]) ** exponent / exponent
+    criterion = np.sum(np.log(updated), axis=1) + np.sum(loss_of_fixed, axis=1)
+    return int(complete[np.argmin(criterion)])

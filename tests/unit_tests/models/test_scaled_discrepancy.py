@@ -153,6 +153,23 @@ def test_fixed_scale():
         likelihood_of(fixed_scale=[1.0, 0.0])
 
 
+@pytest.mark.parametrize("exponent", [1.0, 2.0])
+def test_partly_fixed_scale(exponent):
+    """Test that the fixed scales enter the choice of the best sample."""
+    # The first scale is fixed at 1. The first sample has the smallest updated discrepancy, but
+    # the second one has the maximum profile likelihood.
+    discrepancies = np.array([[3.0, 0.5], [1.0, 1.0], [1.0, 2.0]])
+    likelihood = likelihood_of(exponent=exponent, scale_factor=2.0, fixed_scale=[1.0, np.nan])
+    assert likelihood.scale is None
+
+    likelihood.update_scale(None, discrepancies)
+
+    np.testing.assert_array_equal(likelihood.scale, [2.0, 2.0])
+    # The best sample is the most likely one under its own scales.
+    likelihood.scale = likelihood.scale / 2.0
+    assert np.argmax(likelihood.shifted_log_likelihood(discrepancies)) == 1
+
+
 def test_invalid_discrepancies():
     """Test that negative and vanishing discrepancies are rejected."""
     likelihood = likelihood_of()
