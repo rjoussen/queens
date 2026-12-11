@@ -135,6 +135,7 @@ class AdaptiveSampling(Iterator):
         stop_by_energy_distance=False,
         prediction_ess_criterion=None,
         visualization: AdaptiveSamplingVisualization | None = None,
+        initial_training_data=None,
     ):
         """Initialise AdaptiveSampling.
 
@@ -163,6 +164,10 @@ class AdaptiveSampling(Iterator):
             prediction_ess_criterion (float, opt): Minimum ``prediction_ess`` in two consecutive
                 steps, e.g., 0.5; None for no criterion
             visualization (obj, opt): Visualization object
+            initial_training_data (tuple, opt): Samples and their model outputs, NaN where not
+                simulated, which are added to the training data without simulating them, e.g.,
+                the samples of an earlier stage with the outputs of its experiments; the
+                ``initial_train_samples`` are simulated in addition. Ignored on a restart.
         """
         if not isinstance(solving_iterator, SequentialMonteCarloChopin):
             raise TypeError("solving_iterator must be a SequentialMonteCarloChopin instance")
@@ -183,6 +188,19 @@ class AdaptiveSampling(Iterator):
         self.y_train = np.empty((0, 1))
         self.model_outputs = np.empty((0, self.likelihood_model.observations.size))
         self.model_outputs_failed = np.empty((0, self.likelihood_model.observations.size))
+        if initial_training_data is not None:
+            samples, model_outputs = (
+                np.asarray(data, dtype=float) for data in initial_training_data
+            )
+            if samples.shape[1:] != self.x_train.shape[1:] or model_outputs.shape != (
+                len(samples),
+                self.model_outputs.shape[1],
+            ):
+                raise ValueError(
+                    "initial_training_data must be samples of shape (num_samples, num_parameters) "
+                    "and model outputs of shape (num_samples, num_outputs)."
+                )
+            self.x_train, self.model_outputs = samples, model_outputs
         self.visualization = visualization
         self.num_smc_runs = num_smc_runs
         self.stop_by_energy_distance = stop_by_energy_distance

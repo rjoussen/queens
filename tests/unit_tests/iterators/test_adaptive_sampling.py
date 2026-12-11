@@ -562,6 +562,47 @@ def test_map_noise_from_all_successful_outputs(global_settings, default_paramete
     assert np.isfinite(iterator.y_train).all()
 
 
+def test_initial_training_data(global_settings, default_parameters_uniform_2d):
+    """Test that known training data are used without simulating them again."""
+    likelihood_model = Mock(observations=np.zeros(2))
+    likelihood_model.failed_samples.side_effect = lambda outputs: np.isinf(outputs).any(axis=1)
+    likelihood_model.evaluate_experiments.return_value = np.array([[1.0, 2.0]])
+    likelihood_model.update_from_training_data.side_effect = lambda x, outputs, surrogate: outputs
+    likelihood_model.shifted_log_likelihood_contributions.side_effect = lambda outputs: -outputs
+    likelihood_model.shifted_log_likelihood_upper_bound.return_value = 0.0
+    model = Mock(is_trained=False)
+    model.experiments_to_simulate.return_value = np.ones((1, 1), dtype=bool)
+
+    def create(initial_training_data):
+        return AdaptiveSampling(
+            model=model,
+            parameters=default_parameters_uniform_2d,
+            global_settings=global_settings,
+            likelihood_model=likelihood_model,
+            initial_train_samples=np.array([[0.5, 0.6]]),
+            solving_iterator=Mock(spec=SequentialMonteCarloChopin),
+            num_new_samples=1,
+            num_steps=1,
+            initial_training_data=initial_training_data,
+        )
+
+    known_samples = np.array([[0.1, 0.2], [0.3, 0.4]])
+    iterator = create((known_samples, np.array([[0.5, np.nan], [np.inf, 1.0]])))
+    iterator.add_training_samples()
+
+    # Only the initial train samples are simulated; the known sample with a failed simulation is
+    # dropped.
+    np.testing.assert_array_equal(
+        likelihood_model.evaluate_experiments.call_args.args[0], [[0.5, 0.6]]
+    )
+    np.testing.assert_array_equal(iterator.x_train, [[0.1, 0.2], [0.5, 0.6]])
+    np.testing.assert_array_equal(iterator.model_outputs, [[0.5, np.nan], [1.0, 2.0]])
+    model.initialize.assert_called_once()
+
+    with pytest.raises(ValueError, match="initial_training_data"):
+        create((known_samples, np.zeros((2, 3))))
+
+
 def experiment_inputs(samples):
     """Experiment k sees the shared first input and its own input k + 1."""
     return [samples[:, [0, k + 1]] for k in range(3)]
